@@ -1,8 +1,9 @@
 //! CPU & Memory usage monitor built with `iced`.
 //!
-//! This program samples per‑CPU utilization and overall memory usage using
-//! `sysinfo`, then renders two real‑time charts (CPU and Memory) using
-//! `iced::widget::canvas`. The UI provides controls for:
+//! This program samples per-CPU utilization and overall memory usage using
+//! `sysinfo`, then renders two real-time charts (CPU and Memory) using
+//! a single reusable `LineChart` implemented with `iced::widget::canvas`.
+//! The UI provides controls for:
 //!
 //! - Toggling between showing all CPU cores vs. only the mean
 //! - Enabling/disabling cubic smoothing splines for prettier lines
@@ -10,8 +11,8 @@
 //! - Adjusting the visible time window length
 //! - Adjusting the spline smoothness parameter
 //!
-//! The charts are right‑aligned over a sliding window. X‑axis ticks are time‑
-//! based and automatically derived from the current sampling period; Y‑axis is
+//! The charts are right-aligned over a sliding window. X-axis ticks are time-
+//! based and automatically derived from the current sampling period; Y-axis is
 //! fixed to 0–100%. The mean CPU usage line is highlighted with a thicker
 //! stroke. When splines are enabled, cubic smoothing splines are computed for
 //! smoother visualization without altering the underlying data buffers.
@@ -42,15 +43,15 @@ use tiny_spline_approx::CubicSmoothingSpline;
 /* ---------------- configuration ---------------- */
 
 // number of lines / CPUs is dynamic (from sysinfo)
-/// Lower bound of the charted Y‑axis (percentage).
+/// Lower bound of the charted Y-axis (percentage).
 const Y_MIN: f32 = 0.0;
-/// Upper bound of the charted Y‑axis (percentage).
+/// Upper bound of the charted Y-axis (percentage).
 const Y_MAX: f32 = 100.0;
 
 // time & ticks (window and sampling period are dynamic)
-/// Minor X‑axis tick cadence in seconds.
+/// Minor X-axis tick cadence in seconds.
 const MINOR_TICK_EVERY_S: usize = 1; // minor tick every 1s
-/// Major X‑axis tick cadence in seconds.
+/// Major X-axis tick cadence in seconds.
 const MAJOR_TICK_EVERY_S: usize = 5; // major tick every 5s
 /// Default visible time span of the sliding window, in seconds.
 const DEFAULT_WINDOW_TIME_SPAN_SEC: f32 = 60.0; // default visible time span in seconds
@@ -60,9 +61,9 @@ const DEFAULT_WINDOW_TIME_SPAN_SEC: f32 = 60.0; // default visible time span in 
 const SPLINE_MIN_POINTS: usize = 4; // need at least this many to fit a spline
 /// Number of upsampled segments per original step (visual smoothness).
 const SPLINE_UPSAMPLE: usize = 4; // segments per original step (higher = smoother)
-/// Spline smoothness in [0, 1]: 1.0 = interpolation; 0.0 = least‑squares.
+/// Spline smoothness in [0, 1]: 1.0 = interpolation; 0.0 = least-squares.
 const DEFAULT_SPLINE_SMOOTH: f32 = 1.0; // 1.0: interpolation, 0.0: least-squares approx.
-/// Thickness of the mean CPU usage line.
+/// Thickness of the mean CPU usage line (and memory line).
 const MEAN_LINE_WIDTH: f32 = 3.0; // width of the mean line
 
 // --- UI sizing ---
@@ -74,7 +75,7 @@ const BUTTON_H: f32 = 32.0;
 const INPUT_W: f32 = 120.0;
 /// Text input inner padding.
 const INPUT_PAD: u16 = 6;
-/// Text input font size in device‑independent pixels.
+/// Text input font size in device-independent pixels.
 const INPUT_FONT_PX: f32 = 16.0;
 /// Fixed label width for compact alignment.
 const LABEL_W: f32 = 110.0; // tweak to taste
@@ -136,7 +137,7 @@ enum MonitorMessage {
 struct MonitorState {
     /// System handle for querying CPU/memory stats.
     sys: System,
-    /// Per‑CPU usage buffers; one deque per CPU core.
+    /// Per-CPU usage buffers; one deque per CPU core.
     cpu_data: Vec<VecDeque<f32>>, // one deque per CPU
     /// Overall memory usage buffer (%), sampled in lockstep with CPU.
     mem_data: VecDeque<f32>, // overall memory usage (%)
@@ -204,16 +205,16 @@ impl MonitorState {
         }
     }
 
-    /// Convert the floating‑point sampling period into an `iced::time::Duration`
+    /// Convert the floating-point sampling period into an `iced::time::Duration`
     /// for scheduling the ticker subscription.
     fn sample_period(&self) -> Duration {
         let ms = (self.sample_period_sec.max(0.01) * 1000.0).round() as u64;
         Duration::from_millis(ms)
     }
 
-    /// Re‑sizes (and trims) the ring buffers to match the latest sampling
+    /// Re-sizes (and trims) the ring buffers to match the latest sampling
     /// period and visible window span. Keeps the memory buffer in sync with the
-    /// per‑CPU buffers.
+    /// per-CPU buffers.
     fn apply_new_capacity(&mut self) {
         let cap = capacity_for(self.sample_period_sec, self.window_time_span);
         for buf in &mut self.cpu_data {
@@ -237,7 +238,7 @@ impl MonitorState {
 /* --------------------- update --------------------- */
 
 /// Central update function handling all `MonitorMessage`s. Mutates state and
-/// returns any follow‑up `Task` (such as focus changes); most branches return
+/// returns any follow-up `Task` (such as focus changes); most branches return
 /// `Task::none()` as the app is driven primarily by subscriptions and immediate
 /// state changes.
 fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMessage> {
@@ -245,7 +246,6 @@ fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMess
         MonitorMessage::RefreshRateChanged(val) => {
             // Clamp to two decimals for stable rendering & logging.
             let new_val = (val * 100.0).round() / 100.0;
-            // println!("Value changed to {}", new_val);
             state.sample_period_sec = new_val;
             state.apply_new_capacity();
         }
@@ -256,7 +256,7 @@ fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMess
             let total = state.sys.total_memory() as f32; // KiB
             let used = state.sys.used_memory() as f32; // KiB
             if total > 0.0 {
-                // Convert to percent and ring‑buffer it.
+                // Convert to percent and ring-buffer it.
                 let mem_pct = ((used / total) * 100.0).clamp(Y_MIN, Y_MAX);
                 let cap = capacity_for(state.sample_period_sec, state.window_time_span);
                 if state.mem_data.len() == cap {
@@ -347,9 +347,7 @@ fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMess
 /* ---------------------- view ---------------------- */
 
 /// Declarative UI composition. Builds the control row/column (depending on
-/// width), then two `Canvas` widgets for CPU and Memory charts. The chart
-/// heights scale as a fraction of the current window height with a minimum for
-/// small windows.
+/// width), then two `Canvas` widgets which use the same `LineChart` program.
 fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
     // build the individual widgets once
     let btn_mean = button(text(if state.show_mean_only {
@@ -434,72 +432,83 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         .into()
     };
 
-    let cpu_plot = CpuPlot {
-        data: &state.cpu_data,
+    // Build charts from shared LineChart
+    let cpu_chart = LineChart {
+        series: state.cpu_data.iter().map(SeriesView::new).collect(),
         sample_idx: state.sample_idx,
         sample_period_sec: state.sample_period_sec,
         window_time_span: state.window_time_span,
-        show_mean_only: state.show_mean_only,
         show_spline: state.show_spline,
         spline_smooth: state.spline_smooth,
+        show_mean_only: state.show_mean_only,
+        draw_mean: true,
         title: Some("CPU Usage (%)"),
-        mean_line: true,
     };
 
-    let mem_plot = MemoryPlot {
-        data: &state.mem_data,
+    let mem_chart = LineChart {
+        series: vec![SeriesView::new(&state.mem_data)], // single series
         sample_idx: state.sample_idx,
         sample_period_sec: state.sample_period_sec,
         window_time_span: state.window_time_span,
         show_spline: state.show_spline,
         spline_smooth: state.spline_smooth,
+        show_mean_only: false, // irrelevant for single series
+        draw_mean: true,       // draw as a thick line
         title: Some("Memory Usage (%)"),
     };
 
     column![
         controls,
-        Canvas::new(cpu_plot)
+        Canvas::new(cpu_chart)
             .width(Length::Fill)
-            .height(Length::Fixed(
-                (state.window_height as f32 * 0.45).max(200.0)
-            )),
-        Canvas::new(mem_plot)
+            .height(Length::Fixed((state.window_height as f32 * 0.45).max(200.0))),
+        Canvas::new(mem_chart)
             .width(Length::Fill)
-            .height(Length::Fixed(
-                (state.window_height as f32 * 0.45).max(200.0)
-            )),
+            .height(Length::Fixed((state.window_height as f32 * 0.45).max(200.0))),
     ]
     .padding(16)
     .into()
 }
 
-/* -------------------- canvas ---------------------- */
+/* -------------------- canvas (generic) ---------------------- */
 
-/// Canvas program that draws the CPU usage chart. Supports rendering either all
-/// cores or only the mean line, with optional spline smoothing. X‑axis ticks
-/// are aligned to the global sample index so labels stay stable during scroll.
-struct CpuPlot<'a> {
-    /// Per‑CPU series buffers.
-    data: &'a [VecDeque<f32>],
+/// Read-only view over a right-aligned numeric series (VecDeque<f32>).
+#[derive(Clone, Copy)]
+struct SeriesView<'a> {
+    buf: &'a VecDeque<f32>,
+}
+impl<'a> SeriesView<'a> {
+    fn new(buf: &'a VecDeque<f32>) -> Self { Self { buf } }
+    #[inline] fn len(&self) -> usize { self.buf.len() }
+    #[inline] fn is_empty(&self) -> bool { self.buf.is_empty() }
+    /// Access j-th point from the left (0..len-1).
+    #[inline] fn at(&self, j: usize) -> f32 { self.buf[j] }
+}
+
+/// Canvas program that draws one or more time-series as lines with optional
+/// smoothing splines, time-based ticks, and an optional emphasized mean line.
+struct LineChart<'a> {
+    /// One entry per series (CPU cores or just memory as a single series).
+    series: Vec<SeriesView<'a>>,
     /// Global sample counter at render time.
     sample_idx: u64,
     /// Sampling period in seconds.
     sample_period_sec: f32,
     /// Visible window length in seconds.
     window_time_span: f32,
-    /// If `true`, only the mean line is drawn.
-    show_mean_only: bool,
     /// If `true`, draw splines where possible; otherwise draw polylines.
     show_spline: bool,
     /// Spline smoothness parameter.
     spline_smooth: f32,
+    /// If `true`, only draw the mean (hide individual series).
+    show_mean_only: bool,
+    /// Whether to draw the emphasized mean line.
+    draw_mean: bool,
     /// Optional chart title.
     title: Option<&'static str>,
-    /// Whether to draw the emphasized mean line.
-    mean_line: bool,
 }
 
-impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
+impl<'a> Program<MonitorMessage> for LineChart<'a> {
     type State = ();
 
     fn draw(
@@ -541,17 +550,19 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
             });
         }
 
-        // x-axis at y=0
-        let y0 = map_y(0.0, size.height);
+        // axes and border
+        let w = size.width;
+        let h = size.height;
+
+        let y0 = map_y(0.0, h);
         frame.stroke(
-            &Path::line(iced::Point::new(0.0, y0), iced::Point::new(size.width, y0)),
+            &Path::line(iced::Point::new(0.0, y0), iced::Point::new(w, y0)),
             Stroke {
                 width: 1.0,
                 style: Style::Solid(iced::Color { a: 0.25, ..fg }),
                 ..Default::default()
             },
         );
-        // border rectangle
         frame.stroke(
             &Path::rectangle(iced::Point::ORIGIN, size),
             Stroke {
@@ -561,14 +572,9 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
             },
         );
 
-        // fixed spacing across dynamic capacity, right-aligned
-        let w = size.width;
-        let h = size.height;
-
         // horizontal grid lines at 20%, 40%, 60%, 80%, 100% + labels
         for pct in (20..=100).step_by(20) {
             let y = map_y(pct as f32, h);
-            // grid line
             frame.stroke(
                 &Path::line(iced::Point::new(0.0, y), iced::Point::new(w, y)),
                 Stroke {
@@ -577,7 +583,6 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
                     ..Default::default()
                 },
             );
-            // label on the left edge
             frame.fill_text(Text {
                 content: format!("{}%", pct),
                 position: iced::Point::new(-6.0, y),
@@ -589,18 +594,27 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
             });
         }
 
+        // fixed spacing across dynamic capacity, right-aligned
         let cap = capacity_for(self.sample_period_sec, self.window_time_span);
         let dx = if cap > 1 { w / ((cap as f32) - 1.0) } else { w };
 
         // --- X-axis ticks & labels (time-based) ---
-        let n = self.data.first().map(|d| d.len()).unwrap_or(0);
-        if n >= 2 {
+        let n_anchor = self
+            .series
+            .iter()
+            .find(|s| !s.is_empty())
+            .map(|s| s.len())
+            .unwrap_or(0);
+
+        if n_anchor >= 2 {
             // right-align current window of n samples
-            let start_x = w - ((n as f32 - 1.0) * dx);
+            let start_x = w - ((n_anchor as f32 - 1.0) * dx);
             let bottom_y = h;
 
             // absolute sample index at the leftmost visible column
-            let left_index = self.sample_idx.saturating_sub((n as u64).saturating_sub(1));
+            let left_index = self
+                .sample_idx
+                .saturating_sub((n_anchor as u64).saturating_sub(1));
 
             let sps = (1.0 / self.sample_period_sec).round() as u64;
             let minor_every = (MINOR_TICK_EVERY_S as u64) * sps.max(1);
@@ -617,7 +631,7 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
             };
 
             let mut i = first_minor_i;
-            while i < n {
+            while i < n_anchor {
                 let global = left_index + i as u64;
                 let x = start_x + (i as f32) * dx;
 
@@ -674,11 +688,11 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
             }
         }
 
-        // --- per-CPU series (render with spline or straight) ---
+        // --- per-series (render with spline or straight) ---
         if !self.show_mean_only {
-            let total_series = self.data.len().max(1);
-            for (i, series) in self.data.iter().enumerate() {
-                let n = series.len();
+            let total_series = self.series.len().max(1);
+            for (i, s) in self.series.iter().enumerate() {
+                let n = s.len();
                 if n < 2 {
                     continue;
                 }
@@ -689,7 +703,7 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
 
                 let drew_spline = if self.show_spline && n >= SPLINE_MIN_POINTS {
                     let x: Vec<f32> = (0..n).map(|k| k as f32).collect();
-                    let y: Vec<f32> = series.iter().copied().collect();
+                    let y: Vec<f32> = (0..n).map(|k| s.at(k)).collect();
 
                     if let Ok(spline) = CubicSmoothingSpline::new(&x, &y)
                         .with_smooth(self.spline_smooth)
@@ -735,9 +749,9 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
                     // straight polyline through samples
                     let path = Path::new(|p| {
                         let mut first = true;
-                        for (idx, y) in series.iter().enumerate() {
-                            let x_px = start_x + (idx as f32) * dx;
-                            let y_px = map_y(*y, h);
+                        for j in 0..n {
+                            let x_px = start_x + (j as f32) * dx;
+                            let y_px = map_y(s.at(j), h);
                             let pt = iced::Point::new(x_px, y_px);
                             if first {
                                 p.move_to(pt);
@@ -760,11 +774,11 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
         }
 
         // --- mean line (thicker), across all active series ---
-        if self.mean_line {
-            let active: Vec<&VecDeque<f32>> = self.data.iter().filter(|s| !s.is_empty()).collect();
+        if self.draw_mean {
+            let active: Vec<_> = self.series.iter().filter(|s| !s.is_empty()).collect();
             let k = active.len();
             if k > 0 {
-                // use the common right-aligned window so points line up in time
+                // use common right-aligned window
                 let min_len = active.iter().map(|s| s.len()).min().unwrap_or(0);
                 if min_len >= 2 {
                     // build mean vector (f32), aligned to the right edge
@@ -772,7 +786,7 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
                     for j in 0..min_len {
                         let mut sum = 0.0f32;
                         for s in &active {
-                            sum += s[s.len() - min_len + j];
+                            sum += s.at(s.len() - min_len + j);
                         }
                         mean.push(sum / (k as f32));
                     }
@@ -788,7 +802,8 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
                             let m = ((min_len - 1) * SPLINE_UPSAMPLE).max(2);
                             let xi = Array1::linspace(0.0, (min_len - 1) as f32, m);
                             if let Ok(yi) = spline.approximate(&xi) {
-                                let step_x = ((min_len as f32 - 1.0) * dx) / ((m as f32) - 1.0);
+                                let step_x =
+                                    ((min_len as f32 - 1.0) * dx) / ((m as f32) - 1.0);
                                 let path = Path::new(|p| {
                                     for j in 0..m {
                                         let x_px = start_x_mean + (j as f32) * step_x;
@@ -824,7 +839,7 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
                     if !drew_spline_mean {
                         // straight polyline through mean samples
                         let path = Path::new(|p| {
-                            for (j, _item) in mean.iter().enumerate().take(min_len) {
+                            for j in 0..min_len {
                                 let x_px = start_x_mean + (j as f32) * dx;
                                 let y_px = map_y(mean[j].clamp(Y_MIN, Y_MAX), h);
                                 let pt = iced::Point::new(x_px, y_px);
@@ -853,266 +868,10 @@ impl<'a> Program<MonitorMessage> for CpuPlot<'a> {
     }
 }
 
-/* -------------------- memory canvas ---------------------- */
-
-/// Canvas program for the memory usage chart. Nearly identical to `Plot`, but
-/// with a single series and without the mean aggregation.
-struct MemoryPlot<'a> {
-    /// Memory usage buffer (%).
-    data: &'a VecDeque<f32>,
-    /// Global sample counter at render time.
-    sample_idx: u64,
-    /// Sampling period in seconds.
-    sample_period_sec: f32,
-    /// Visible window length in seconds.
-    window_time_span: f32,
-    /// If `true`, attempt spline rendering.
-    show_spline: bool,
-    /// Spline smoothness parameter.
-    spline_smooth: f32,
-    /// Optional chart title.
-    title: Option<&'static str>,
-}
-
-impl<'a> Program<MonitorMessage> for MemoryPlot<'a> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
-        theme: &Theme,
-        bounds: iced::Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let bg = theme.palette().background;
-        let fg = theme.palette().text;
-
-        frame.fill_rectangle([0.0, 0.0].into(), frame.size(), bg);
-
-        let pad = 32.0;
-        let origin = iced::Point::new(pad, pad);
-        let size = iced::Size::new(
-            (frame.width() - pad * 2.0).max(50.0),
-            (frame.height() - pad * 2.0).max(50.0),
-        );
-        frame.translate(iced::Vector::new(origin.x, origin.y));
-
-        if let Some(t) = self.title {
-            frame.fill_text(Text {
-                content: t.to_string(),
-                position: iced::Point::new(0.0, -10.0),
-                color: fg,
-                size: iced::Pixels(14.0),
-                horizontal_alignment: Horizontal::Left,
-                vertical_alignment: Vertical::Bottom,
-                ..Default::default()
-            });
-        }
-
-        // axes and border
-        let y0 = map_y(0.0, size.height);
-        frame.stroke(
-            &Path::line(iced::Point::new(0.0, y0), iced::Point::new(size.width, y0)),
-            Stroke {
-                width: 1.0,
-                style: Style::Solid(iced::Color { a: 0.25, ..fg }),
-                ..Default::default()
-            },
-        );
-        frame.stroke(
-            &Path::rectangle(iced::Point::ORIGIN, size),
-            Stroke {
-                width: 1.0,
-                style: Style::Solid(iced::Color { a: 0.4, ..fg }),
-                ..Default::default()
-            },
-        );
-
-        let w = size.width;
-        let h = size.height;
-
-        // horizontal grid lines at 20%, 40%, 60%, 80%, 100% + labels
-        for pct in (20..=100).step_by(20) {
-            let y = map_y(pct as f32, h);
-            // grid line
-            frame.stroke(
-                &Path::line(iced::Point::new(0.0, y), iced::Point::new(w, y)),
-                Stroke {
-                    width: 1.0,
-                    style: Style::Solid(iced::Color { a: 0.12, ..fg }),
-                    ..Default::default()
-                },
-            );
-            // label on the left edge
-            frame.fill_text(Text {
-                content: format!("{}%", pct),
-                position: iced::Point::new(-6.0, y),
-                color: iced::Color { a: 0.6, ..fg },
-                size: iced::Pixels(11.0),
-                horizontal_alignment: Horizontal::Right,
-                vertical_alignment: Vertical::Center,
-                ..Default::default()
-            });
-        }
-
-        let cap = capacity_for(self.sample_period_sec, self.window_time_span);
-        let dx = if cap > 1 { w / ((cap as f32) - 1.0) } else { w };
-
-        let n = self.data.len();
-        if n >= 2 {
-            // ticks
-            let start_x = w - ((n as f32 - 1.0) * dx);
-            let bottom_y = h;
-            let left_index = self.sample_idx.saturating_sub((n as u64).saturating_sub(1));
-
-            let sps = (1.0 / self.sample_period_sec).round() as u64;
-            let minor_every = (MINOR_TICK_EVERY_S as u64) * sps.max(1);
-            let major_every = (MAJOR_TICK_EVERY_S as u64) * sps.max(1);
-
-            let first_minor_i = {
-                let rem = left_index % minor_every;
-                if rem == 0 {
-                    0
-                } else {
-                    (minor_every - rem) as usize
-                }
-            };
-
-            let mut i = first_minor_i;
-            while i < n {
-                let global = left_index + i as u64;
-                let x = start_x + (i as f32) * dx;
-
-                frame.stroke(
-                    &Path::line(
-                        iced::Point::new(x, bottom_y - 6.0),
-                        iced::Point::new(x, bottom_y),
-                    ),
-                    Stroke {
-                        width: 1.0,
-                        style: Style::Solid(iced::Color { a: 0.35, ..fg }),
-                        ..Default::default()
-                    },
-                );
-
-                if major_every != 0 && global % major_every == 0 {
-                    frame.stroke(
-                        &Path::line(
-                            iced::Point::new(x, bottom_y - 10.0),
-                            iced::Point::new(x, bottom_y),
-                        ),
-                        Stroke {
-                            width: 1.0,
-                            style: Style::Solid(iced::Color { a: 0.65, ..fg }),
-                            ..Default::default()
-                        },
-                    );
-                    frame.stroke(
-                        &Path::line(iced::Point::new(x, 0.0), iced::Point::new(x, h)),
-                        Stroke {
-                            width: 1.0,
-                            style: Style::Solid(iced::Color { a: 0.12, ..fg }),
-                            ..Default::default()
-                        },
-                    );
-
-                    let secs = (global as f32 * self.sample_period_sec).round() as u64;
-                    let mm = secs / 60;
-                    let ss = secs % 60;
-                    frame.fill_text(Text {
-                        content: format!("{:02}:{:02}", mm, ss),
-                        position: iced::Point::new(x, bottom_y + 14.0),
-                        color: fg,
-                        size: iced::Pixels(12.0),
-                        horizontal_alignment: Horizontal::Center,
-                        vertical_alignment: Vertical::Top,
-                        ..Default::default()
-                    });
-                }
-
-                i += minor_every as usize;
-            }
-
-            // line (spline or straight)
-            let start_x = w - ((n as f32 - 1.0) * dx);
-            let color = iced::Color { a: 0.95, ..fg };
-
-            let drew_spline = if self.show_spline && n >= SPLINE_MIN_POINTS {
-                let x: Vec<f32> = (0..n).map(|k| k as f32).collect();
-                let y: Vec<f32> = self.data.iter().copied().collect();
-                if let Ok(spline) = CubicSmoothingSpline::new(&x, &y)
-                    .with_smooth(self.spline_smooth)
-                    .build()
-                {
-                    let m = ((n - 1) * SPLINE_UPSAMPLE).max(2);
-                    let xi = Array1::linspace(0.0, (n - 1) as f32, m);
-                    if let Ok(yi) = spline.approximate(&xi) {
-                        let step_x = ((n as f32 - 1.0) * dx) / ((m as f32) - 1.0);
-                        let path = Path::new(|p| {
-                            for j in 0..m {
-                                let x_px = start_x + (j as f32) * step_x;
-                                let y_px = map_y(yi[j].clamp(Y_MIN, Y_MAX), h);
-                                let pt = iced::Point::new(x_px, y_px);
-                                if j == 0 {
-                                    p.move_to(pt);
-                                } else {
-                                    p.line_to(pt);
-                                }
-                            }
-                        });
-                        frame.stroke(
-                            &path,
-                            Stroke {
-                                width: MEAN_LINE_WIDTH,
-                                style: Style::Solid(color),
-                                ..Default::default()
-                            },
-                        );
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if !drew_spline {
-                let path = Path::new(|p| {
-                    for (idx, &v) in self.data.iter().enumerate() {
-                        let x_px = start_x + (idx as f32) * dx;
-                        let y_px = map_y(v, h);
-                        let pt = iced::Point::new(x_px, y_px);
-                        if idx == 0 {
-                            p.move_to(pt);
-                        } else {
-                            p.line_to(pt);
-                        }
-                    }
-                });
-                frame.stroke(
-                    &path,
-                    Stroke {
-                        width: MEAN_LINE_WIDTH,
-                        style: Style::Solid(color),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-
-        vec![frame.into_geometry()]
-    }
-}
-
 /* -------------------- helpers ---------------------- */
 
-/// Map a data value in `[Y_MIN, Y_MAX]` to canvas Y‑pixels with origin at the
-/// top‑left; higher values map closer to the top border.
+/// Map a data value in `[Y_MIN, Y_MAX]` to canvas Y-pixels with origin at the
+/// top-left; higher values map closer to the top border.
 fn map_y(v: f32, height: f32) -> f32 {
     let t = (v - Y_MIN) / (Y_MAX - Y_MIN);
     (1.0 - t) * height
