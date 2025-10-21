@@ -538,9 +538,9 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
         frame.translate(iced::Vector::new(origin.x, origin.y));
 
         // optional title
-        if let Some(t) = self.title {
+        if let Some(title) = self.title {
             frame.fill_text(Text {
-                content: t.to_string(),
+                content: title.to_string(),
                 position: iced::Point::new(0.0, -10.0),
                 color: fg,
                 size: iced::Pixels(14.0),
