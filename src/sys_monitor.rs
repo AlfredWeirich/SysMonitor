@@ -928,6 +928,8 @@ use std::{
     env,
     path::{Path, PathBuf},
 };
+
+#[allow(dead_code)]
 fn resource_path(rel: impl AsRef<Path>) -> PathBuf {
     // Path to the running executable
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
