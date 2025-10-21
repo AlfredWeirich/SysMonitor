@@ -22,7 +22,7 @@ use iced::keyboard;
 use iced::keyboard::key::Named;
 use iced::time;
 use iced::time::Duration;
-use iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program, Stroke, Style, Text};
+use iced::widget::canvas::{Canvas, Frame, Geometry, Path as IcedPath, Program, Stroke, Style, Text};
 use iced::widget::focus_next;
 use iced::widget::focus_previous;
 use iced::widget::{button, column, row, text, text_input};
@@ -556,7 +556,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
 
         let y0 = map_y(0.0, h);
         frame.stroke(
-            &Path::line(iced::Point::new(0.0, y0), iced::Point::new(w, y0)),
+            &IcedPath::line(iced::Point::new(0.0, y0), iced::Point::new(w, y0)),
             Stroke {
                 width: 1.0,
                 style: Style::Solid(iced::Color { a: 0.25, ..fg }),
@@ -564,7 +564,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
             },
         );
         frame.stroke(
-            &Path::rectangle(iced::Point::ORIGIN, size),
+            &IcedPath::rectangle(iced::Point::ORIGIN, size),
             Stroke {
                 width: 1.0,
                 style: Style::Solid(iced::Color { a: 0.4, ..fg }),
@@ -576,7 +576,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
         for pct in (20..=100).step_by(20) {
             let y = map_y(pct as f32, h);
             frame.stroke(
-                &Path::line(iced::Point::new(0.0, y), iced::Point::new(w, y)),
+                &IcedPath::line(iced::Point::new(0.0, y), iced::Point::new(w, y)),
                 Stroke {
                     width: 1.0,
                     style: Style::Solid(iced::Color { a: 0.12, ..fg }),
@@ -637,7 +637,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
 
                 // minor tick
                 frame.stroke(
-                    &Path::line(
+                    &IcedPath::line(
                         iced::Point::new(x, bottom_y - 6.0),
                         iced::Point::new(x, bottom_y),
                     ),
@@ -651,7 +651,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
                 // major tick + grid + label
                 if major_every != 0 && global % major_every == 0 {
                     frame.stroke(
-                        &Path::line(
+                        &IcedPath::line(
                             iced::Point::new(x, bottom_y - 10.0),
                             iced::Point::new(x, bottom_y),
                         ),
@@ -662,7 +662,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
                         },
                     );
                     frame.stroke(
-                        &Path::line(iced::Point::new(x, 0.0), iced::Point::new(x, h)),
+                        &IcedPath::line(iced::Point::new(x, 0.0), iced::Point::new(x, h)),
                         Stroke {
                             width: 1.0,
                             style: Style::Solid(iced::Color { a: 0.12, ..fg }),
@@ -714,7 +714,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
 
                         if let Ok(yi) = spline.approximate(&xi) {
                             let step_x = ((n as f32 - 1.0) * dx) / ((m as f32) - 1.0);
-                            let path = Path::new(|p| {
+                            let path = IcedPath::new(|p| {
                                 for j in 0..m {
                                     let x_px = start_x + (j as f32) * step_x;
                                     let y_px = map_y(yi[j].clamp(Y_MIN, Y_MAX), h);
@@ -747,7 +747,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
 
                 if !drew_spline {
                     // straight polyline through samples
-                    let path = Path::new(|p| {
+                    let path = IcedPath::new(|p| {
                         let mut first = true;
                         for j in 0..n {
                             let x_px = start_x + (j as f32) * dx;
@@ -804,7 +804,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
                             if let Ok(yi) = spline.approximate(&xi) {
                                 let step_x =
                                     ((min_len as f32 - 1.0) * dx) / ((m as f32) - 1.0);
-                                let path = Path::new(|p| {
+                                let path = IcedPath::new(|p| {
                                     for j in 0..m {
                                         let x_px = start_x_mean + (j as f32) * step_x;
                                         let y_px = map_y(yi[j].clamp(Y_MIN, Y_MAX), h);
@@ -838,7 +838,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
 
                     if !drew_spline_mean {
                         // straight polyline through mean samples
-                        let path = Path::new(|p| {
+                        let path = IcedPath::new(|p| {
                             for j in 0..min_len {
                                 let x_px = start_x_mean + (j as f32) * dx;
                                 let y_px = map_y(mean[j].clamp(Y_MIN, Y_MAX), h);
