@@ -22,7 +22,9 @@ use iced::keyboard;
 use iced::keyboard::key::Named;
 use iced::time;
 use iced::time::Duration;
-use iced::widget::canvas::{Canvas, Frame, Geometry, Path as IcedPath, Program, Stroke, Style, Text};
+use iced::widget::canvas::{
+    Canvas, Frame, Geometry, Path as IcedPath, Program, Stroke, Style, Text,
+};
 use iced::widget::focus_next;
 use iced::widget::focus_previous;
 use iced::widget::{button, column, row, text, text_input};
@@ -94,6 +96,10 @@ fn capacity_for(sample_period_sec: f32, window_sec: f32) -> usize {
 /// subscriptions for the ticker (based on the current sampling period) and
 /// event relay. The `sysinfo` font is registered for consistent rendering.
 pub fn main() -> iced::Result {
+    // let icon_path = resource_path("assets/AppIcon.icns");
+    // let out=format!("IconPath: {:?}", icon_path);
+    // let _ =std::fs::write("/Users/fredi/Data/Projekte/Rust/250901_iced_sys_monitor/output.txt", out);
+
     iced::application("CPU/Memory Usage Monitor", update, view)
         // dynamic subscription: follows state.sample_period()
         .subscription(|state: &MonitorState| {
@@ -461,10 +467,14 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         controls,
         Canvas::new(cpu_chart)
             .width(Length::Fill)
-            .height(Length::Fixed((state.window_height as f32 * 0.45).max(200.0))),
+            .height(Length::Fixed(
+                (state.window_height as f32 * 0.45).max(200.0)
+            )),
         Canvas::new(mem_chart)
             .width(Length::Fill)
-            .height(Length::Fixed((state.window_height as f32 * 0.45).max(200.0))),
+            .height(Length::Fixed(
+                (state.window_height as f32 * 0.45).max(200.0)
+            )),
     ]
     .padding(16)
     .into()
@@ -478,11 +488,22 @@ struct SeriesView<'a> {
     buf: &'a VecDeque<f32>,
 }
 impl<'a> SeriesView<'a> {
-    fn new(buf: &'a VecDeque<f32>) -> Self { Self { buf } }
-    #[inline] fn len(&self) -> usize { self.buf.len() }
-    #[inline] fn is_empty(&self) -> bool { self.buf.is_empty() }
+    fn new(buf: &'a VecDeque<f32>) -> Self {
+        Self { buf }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
     /// Access j-th point from the left (0..len-1).
-    #[inline] fn at(&self, j: usize) -> f32 { self.buf[j] }
+    #[inline]
+    fn at(&self, j: usize) -> f32 {
+        self.buf[j]
+    }
 }
 
 /// Canvas program that draws one or more time-series as lines with optional
@@ -802,8 +823,7 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
                             let m = ((min_len - 1) * SPLINE_UPSAMPLE).max(2);
                             let xi = Array1::linspace(0.0, (min_len - 1) as f32, m);
                             if let Ok(yi) = spline.approximate(&xi) {
-                                let step_x =
-                                    ((min_len as f32 - 1.0) * dx) / ((m as f32) - 1.0);
+                                let step_x = ((min_len as f32 - 1.0) * dx) / ((m as f32) - 1.0);
                                 let path = IcedPath::new(|p| {
                                     for j in 0..m {
                                         let x_px = start_x_mean + (j as f32) * step_x;
@@ -902,4 +922,24 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> iced::Color {
     };
     let m = v - c;
     iced::Color::from_rgb(r1 + m, g1 + m, b1 + m)
+}
+
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+fn resource_path(rel: impl AsRef<Path>) -> PathBuf {
+    // Path to the running executable
+    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    // If we’re inside My.app/Contents/MacOS, hop to Contents/Resources
+    if let Some(macos_dir) = exe.parent() {
+        if macos_dir.ends_with("MacOS") {
+            if let Some(contents_dir) = macos_dir.parent() {
+                let res = contents_dir.join("Resources");
+                return res.join(rel.as_ref());
+            }
+        }
+    }
+    // Fallback for `cargo run`: use repo-relative path
+    PathBuf::from(rel.as_ref())
 }
