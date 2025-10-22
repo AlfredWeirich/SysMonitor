@@ -5,20 +5,11 @@ edition = "2024"
 
 [dependencies]
 iced = { version = "0.13.1", features = ["canvas", "tokio"] }
-#crossbeam-channel = "0.5"
 sysinfo = "0.37.0"
 ndarray = "0.16.1"
-#almost = "0.2.0"
-#num-traits = "0.2.19"
-#thiserror = "2.0.16"
-#sprs = "0.11.3"
-#sprs-ldl = "0.10.0"
-#itertools = "0.14.0"
 iced_aw = { version = "0.12.2", features = [] }
 iced_fonts = { version = "0.2.1", features = [] }
-
-# both seems to work
- tiny_spline_approx = { git = "ssh://git@github.com/AlfredWeirich/tiny_spline_approx.git", branch = "master" }
+tiny_spline_approx = { git = "ssh://git@github.com/AlfredWeirich/tiny_spline_approx.git", branch = "master" }
 #tiny_spline_approx = { git = "https://github.com/AlfredWeirich/tiny_spline_approx.git", branch = "master" }
 
 [profile.release]
@@ -31,22 +22,12 @@ debug = 0              # strip debug info from the artifact
 overflow-checks = false
 debug-assertions = false
 
-
-#[[bin]] 
-#name = "monitor"
-#path = "src/main.rs"
-
 [[bin]] 
 name = "monitor"
 path = "src/sys_monitor.rs"
 
-#[[bin]] 
-#name = "number"
-#path = "src/number_input.rs"
-
-
 [package.metadata.bundle]
 name = "SysMonitor"
 identifier = "eu.aweirich.sysmonitor"
-icon = ["assets/AppIcon.icns"]       
+icon = ["assets/SysMonitor.icns"]       
 #resources = ["assets/"]              
