@@ -115,3 +115,4 @@ Put read-only assets in resources.
 For user-writable files (logs, settings), don’t write into the .app. Use a per-user directory like ~/Library/Application Support/SysMonitor/ (via the directories crate).
 
 ** if you want code sign and notarize it: thats an own chapter **
+Be in the Apple Developer Program!
