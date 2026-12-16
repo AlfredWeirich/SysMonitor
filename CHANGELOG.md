@@ -6,12 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+
+## [0.3.0] - 2026-12-16
+
 ### Added
 - IDE-style text-only tab bar (`CPU / Memory` and `Network`) directly above the charts.
 - **Network** tab displaying live Download (RX) and Upload (TX) throughput in KB/s via `sysinfo::Networks` (excluding loopback interfaces), with auto-scaled Y axes, synchronized X axes, optional spline smoothing, and a live `RX / TX` readout in the toolbar.
 - Unit tests for throughput formatting (`format_rate_kbps`) and chart upper-bound scaling (`nice_upper_bound`).
-
-## [0.3.0] - 2026-12-16
 
 ### Added
 - Interactive 2D charting powered by `cartesius` (`0.3.4`) with synchronized X axes, hover crosshairs, nearest-point tooltips, pan/zoom, box zoom, disabled minor grids, and 10 Y-axis labels.
