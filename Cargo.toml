@@ -4,11 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-iced = { version = "0.13.1", features = ["canvas", "tokio"] }
+iced = { version = "0.14", features = ["canvas", "image-without-codecs", "tokio"] }
+cartesius = "0.3"
 sysinfo = "0.37.0"
 ndarray = "0.17"
-iced_aw = { version = "0.12.2", features = [] }
-iced_fonts = { version = "0.2.1", features = [] }
 spline-approx = "0.4"
 log = "0.4.29"
 oslog = "0.2.0"

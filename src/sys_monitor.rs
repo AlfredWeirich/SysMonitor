@@ -1,229 +1,251 @@
-//! CPU & Memory usage monitor built with `iced`.
+//! CPU & Memory usage monitor built with `iced` 0.14 and `cartesius`.
 //!
 //! This program samples per-CPU utilization and overall memory usage using
-//! `sysinfo`, then renders two real-time charts (CPU and Memory) using
-//! a single reusable `LineChart` implemented with `iced::widget::canvas`.
-//! The UI provides controls for:
+//! `sysinfo`, then renders two real-time interactive 2D charts (CPU and Memory)
+//! stacked vertically inside a `cartesius::MultiChart` with synchronized X axes.
 //!
+//! The UI provides controls for:
 //! - Toggling between showing all CPU cores vs. only the mean
-//! - Enabling/disabling cubic smoothing splines for prettier lines
+//! - Enabling/disabling cubic smoothing splines (`spline-approx`) for smoother curves
 //! - Adjusting the sampling period (refresh rate)
 //! - Adjusting the visible time window length
 //! - Adjusting the spline smoothness parameter
-//!
-//! The charts are right-aligned over a sliding window. X-axis ticks are time-
-//! based and automatically derived from the current sampling period; Y-axis is
-//! fixed to 0–100%. The mean CPU usage line is highlighted with a thicker
-//! stroke. When splines are enabled, cubic smoothing splines are computed for
-//! smoother visualization without altering the underlying data buffers.
-
-use iced::alignment::{Horizontal, Vertical};
-use iced::keyboard;
-use iced::keyboard::key::Named;
-use iced::time;
-use iced::time::Duration;
-use iced::widget::canvas::{
-    Canvas, Frame, Geometry, Path as IcedPath, Program, Stroke, Style, Text,
-};
-use iced::widget::focus_next;
-use iced::widget::focus_previous;
-use iced::widget::{button, column, row, text, text_input};
-use iced::{Element, Length, Task, Theme};
-use iced::{Event, Subscription, window};
-use iced_fonts::REQUIRED_FONT_BYTES;
-
-use iced_aw::number_input;
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System};
-
+use cartesius::{
+    ChartTheme, GridItem, LegendPosition, MultiChart, PointData, Series, SeriesStyle, SingleChart,
+};
+use iced::alignment::Vertical;
+use iced::keyboard;
+use iced::keyboard::key::Named;
+use iced::time::{self, Duration};
+use iced::widget::operation::{focus_next, focus_previous};
+use iced::widget::{button, column, container, row, text, text_input};
+use iced::{Element, Event, Length, Subscription, Task, window};
 use ndarray::Array1;
-
 use spline_approx::CubicSmoothingSpline;
+use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System};
 
 /* ---------------- configuration ---------------- */
 
-// number of lines / CPUs is dynamic (from sysinfo)
 /// Lower bound of the charted Y-axis (percentage).
 const Y_MIN: f32 = 0.0;
 /// Upper bound of the charted Y-axis (percentage).
 const Y_MAX: f32 = 100.0;
 
-// time & ticks (window and sampling period are dynamic)
-/// Minor X-axis tick cadence in seconds.
-const MINOR_TICK_EVERY_S: usize = 1; // minor tick every 1s
-/// Major X-axis tick cadence in seconds.
-const MAJOR_TICK_EVERY_S: usize = 5; // major tick every 5s
+/// Default sampling period in seconds.
+const DEFAULT_SAMPLE_PERIOD_SEC: f32 = 0.5;
+/// Step size when adjusting the refresh rate via the `−`/`+` buttons.
+const REFRESH_RATE_STEP_SEC: f32 = 0.1;
 /// Default visible time span of the sliding window, in seconds.
-const DEFAULT_WINDOW_TIME_SPAN_SEC: f32 = 60.0; // default visible time span in seconds
+const DEFAULT_WINDOW_TIME_SPAN_SEC: f32 = 60.0;
 
-// --- spline rendering tweaks (view-time only) ---
 /// Minimum sample count required before attempting a spline fit.
-const SPLINE_MIN_POINTS: usize = 4; // need at least this many to fit a spline
+const SPLINE_MIN_POINTS: usize = 4;
 /// Number of upsampled segments per original step (visual smoothness).
-const SPLINE_UPSAMPLE: usize = 4; // segments per original step (higher = smoother)
-/// Spline smoothness in [0, 1]: 1.0 = interpolation; 0.0 = least-squares.
-const DEFAULT_SPLINE_SMOOTH: f32 = 1.0; // 1.0: interpolation, 0.0: least-squares approx.
-/// Thickness of the mean CPU usage line (and memory line).
-const MEAN_LINE_WIDTH: f32 = 3.0; // width of the mean line
+const SPLINE_UPSAMPLE: usize = 4;
+/// Spline smoothness in `[0, 1]`: `1.0` = interpolation; `0.0` = least-squares.
+const DEFAULT_SPLINE_SMOOTH: f32 = 1.0;
+
+/// Stroke width (px) for individual CPU core lines.
+const CORE_LINE_WIDTH: u32 = 1;
+/// Stroke width (px) for the mean CPU line and the memory usage line.
+const MEAN_LINE_WIDTH: u32 = 3;
+/// RGB color used for emphasized mean CPU and memory lines.
+const MEAN_LINE_COLOR: [u8; 3] = [30, 30, 30];
+/// Shared X-axis synchronization group connecting the CPU and Memory charts.
+const LINKED_X_GROUP: &str = "sys_monitor_time";
+
+/// Tile index of the CPU chart inside [`MultiChart`].
+const CPU_TILE_IDX: usize = 0;
+/// Tile index of the Memory chart inside [`MultiChart`].
+const MEM_TILE_IDX: usize = 1;
 
 // --- UI sizing ---
 /// Default button width in logical pixels.
-const BUTTON_W: f32 = 140.0;
+const BUTTON_W: f32 = 120.0;
 /// Default button height in logical pixels.
 const BUTTON_H: f32 = 32.0;
+/// Compact stepper button width (`−`/`+`) in logical pixels.
+const STEP_BTN_W: f32 = 30.0;
 /// Text input width in logical pixels.
-const INPUT_W: f32 = 120.0;
+const INPUT_W: f32 = 84.0;
 /// Text input inner padding.
 const INPUT_PAD: u16 = 6;
 /// Text input font size in device-independent pixels.
-const INPUT_FONT_PX: f32 = 16.0;
+const INPUT_FONT_PX: f32 = 15.0;
 /// Fixed label width for compact alignment.
-const LABEL_W: f32 = 110.0; // tweak to taste
+const LABEL_W: f32 = 115.0;
 
 /// Compute the ring buffer capacity given a sampling period and a visible window
-/// length. The `+1` ensures that `CAPACITY-1` intervals exactly cover the
-/// requested window duration.
-#[inline(always)]
+/// length. The `+1` ensures that `capacity - 1` intervals cover `window_sec`.
+#[inline]
 fn capacity_for(sample_period_sec: f32, window_sec: f32) -> usize {
-    // +1 so that CAPACITY-1 spacing covers window_sec exactly
-    let cap = (window_sec / sample_period_sec.max(0.001)).ceil() as usize + 1;
-    cap
+    (window_sec / sample_period_sec.max(0.001)).ceil() as usize + 1
 }
 
-/// Entry point: configures the `iced` application, including dynamic
-/// subscriptions for the ticker (based on the current sampling period) and
-/// event relay. The `sysinfo` font is registered for consistent rendering.
+/// Entry point: initializes macOS unified logging and runs the `iced` 0.14 application.
 pub fn main() -> iced::Result {
     // Initialize Apple's Unified Logging System
     let _ = oslog::OsLogger::new("eu.aweirich.sysmonitor")
         .level_filter(log::LevelFilter::Debug)
         .init();
 
-    iced::application("CPU/Memory Usage Monitor", update, view)
-        // dynamic subscription: follows state.sample_period()
+    iced::application(MonitorState::new, update, view)
+        .title("CPU/Memory Usage Monitor")
         .subscription(|state: &MonitorState| {
             Subscription::batch([
                 time::every(state.sample_period()).map(|_| MonitorMessage::Tick),
                 iced::event::listen().map(MonitorMessage::IcedEvent),
             ])
         })
-        .settings(iced::Settings::default())
-        .font(REQUIRED_FONT_BYTES)
-        .run_with(|| (MonitorState::new(), Task::none()))
+        .antialiasing(true)
+        .run()
 }
 
 /* ---------------- state & messages ---------------- */
 
-/// Messages represent all user and system events that can mutate the state.
+/// Messages representing all user and system events that mutate [`MonitorState`].
 #[derive(Debug, Clone)]
 enum MonitorMessage {
-    /// Periodic timer tick: triggers sampling of CPU & memory.
+    /// Periodic sampling tick for CPU and memory usage.
     Tick,
-    /// Toggle between showing only the mean CPU line or all cores.
+    /// Relay of raw `iced` window and keyboard events.
+    IcedEvent(Event),
+    /// Toggle between all CPU cores and mean-only display.
     ToggleMeanOnly,
-    /// Toggle spline rendering on/off.
+    /// Toggle cubic smoothing spline rendering on/off.
     ToggleSpline,
-    /// Text input change for window length (seconds).
+    /// Step refresh rate down by [`REFRESH_RATE_STEP_SEC`].
+    DecreaseRefreshRate,
+    /// Step refresh rate up by [`REFRESH_RATE_STEP_SEC`].
+    IncreaseRefreshRate,
+    /// Text input change for refresh rate (seconds).
+    RefreshRateChanged(String),
+    /// Submission/enter for refresh rate.
+    RefreshRateSubmit,
+    /// Text input change for visible time window length (seconds).
     WindowTimeSpanChanged(String),
-    /// Submission/enter for window length.
+    /// Submission/enter for visible time window length.
     WindowTimeSpanSubmit,
     /// Text input change for spline smoothness factor.
     SplineSmoothChanged(String),
     /// Submission/enter for spline smoothness.
     SplineSmoothSubmit,
-    /// Raw iced event (keyboard, window resize, etc.).
-    IcedEvent(Event),
-    /// Number input change for refresh rate (seconds).
-    RefreshRateChanged(f32),
 }
 
-/// Application state. Holds the sampled data series, UI toggles, and runtime
-/// controls (sampling period, window span, spline parameters, and window size).
+/// Application state holding `sysinfo` handle, rolling time-series buffers,
+/// UI controls, and the `cartesius` [`MultiChart`] widget.
 struct MonitorState {
-    /// System handle for querying CPU/memory stats.
+    /// `sysinfo` system inspector.
     sys: System,
-    /// Per-CPU usage buffers; one deque per CPU core.
-    cpu_data: Vec<VecDeque<f32>>, // one deque per CPU
-    /// Overall memory usage buffer (%), sampled in lockstep with CPU.
-    mem_data: VecDeque<f32>, // overall memory usage (%)
-    /// Monotonic sample counter; used for time labels & alignment.
-    sample_idx: u64,
-    /// If `true`, only the mean CPU usage line is rendered.
+    /// Monotonic start instant used to derive elapsed sample timestamps (seconds).
+    start_time: Instant,
+    /// Elapsed timestamps (in seconds) corresponding to each sample column.
+    timestamps: VecDeque<f32>,
+    /// Per-CPU rolling buffers of utilization percentages (`0..=100`).
+    cpu_data: Vec<VecDeque<f32>>,
+    /// Memory utilization rolling buffer (`0..=100`).
+    mem_data: VecDeque<f32>,
+    /// If `true`, hide individual CPU cores and render only the mean line.
     show_mean_only: bool,
-    /// If `true`, attempt to render series using cubic smoothing splines.
+    /// If `true`, smooth curves with `spline-approx` before pushing to `cartesius`.
     show_spline: bool,
-    /// Sampling period in seconds (updated at runtime via the number input).
+    /// Current sampling period in seconds.
     sample_period_sec: f32,
-    /// Currently configured visible window span (seconds).
+    /// Text field mirror of `sample_period_sec`.
+    sample_period_input: String,
+    /// Visible time window length in seconds.
     window_time_span: f32,
-    /// Text field mirror of `window_time_span` (for editing/validation).
+    /// Text field mirror of `window_time_span`.
     window_time_span_input: String,
-    /// Spline smoothness parameter in [0, 1].
+    /// Spline smoothness parameter in `[0, 1]`.
     spline_smooth: f32,
-    /// Text field mirror of `spline_smooth` (for editing/validation).
+    /// Text field mirror of `spline_smooth`.
     spline_smooth_input: String,
-    /// Latest known window width in pixels (tracked on resize).
+    /// Latest known window width in pixels (used for compact/wide toolbar layout).
     window_width: u32,
-    /// Latest known window height in pixels (tracked on resize).
-    window_height: u32,
+    /// Two-tile vertical `cartesius` dashboard (CPU top, Memory bottom).
+    multi_chart: MultiChart,
 }
 
 impl MonitorState {
-    /// Initialize the state and warm up `sysinfo` so that the first
-    /// `cpu_usage()` calls return meaningful values. Also sets up initial
-    /// buffer capacities based on the default sampling period and time window.
+    /// Initialize the state, warm up `sysinfo`, and build the initial [`MultiChart`].
     fn new() -> Self {
-        // Warm up sysinfo so cpu_usage() returns meaningful values
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
         sys.refresh_cpu_usage();
         sys.refresh_memory();
 
-        // Initial settings
-        let sample_period_sec = 0.5;
-        let target_window_sec = DEFAULT_WINDOW_TIME_SPAN_SEC;
+        let sample_period_sec = DEFAULT_SAMPLE_PERIOD_SEC;
+        let window_time_span = DEFAULT_WINDOW_TIME_SPAN_SEC;
         let spline_smooth = DEFAULT_SPLINE_SMOOTH;
+        let cap = capacity_for(sample_period_sec, window_time_span);
 
-        let cap = capacity_for(sample_period_sec, target_window_sec);
-
-        // Initialize deques to actual CPU count
         let cpu_count = sys.cpus().len();
-        let data = (0..cpu_count)
+        let cpu_data = (0..cpu_count)
             .map(|_| VecDeque::with_capacity(cap + 1))
             .collect();
 
+        let cpu_chart = build_single_chart("CPU Usage (%)", -window_time_span, 0.0, Vec::new());
+        let mem_chart = build_single_chart("Memory Usage (%)", -window_time_span, 0.0, Vec::new());
+        let multi_chart = MultiChart::new(vec![
+            GridItem::from(cpu_chart),
+            GridItem::from(mem_chart),
+        ])
+        .with_grid(2, 1)
+        .with_theme(ChartTheme::light());
+
         Self {
             sys,
-            cpu_data: data,
+            start_time: Instant::now(),
+            timestamps: VecDeque::with_capacity(cap + 1),
+            cpu_data,
             mem_data: VecDeque::with_capacity(cap + 1),
-            sample_idx: 0,
             show_mean_only: false,
-            show_spline: true, // start with spline ON
+            show_spline: true,
             sample_period_sec,
-            window_time_span: target_window_sec,
-            window_time_span_input: format!("{:.1}", target_window_sec),
+            sample_period_input: format!("{sample_period_sec:.2}"),
+            window_time_span,
+            window_time_span_input: format!("{window_time_span:.1}"),
             spline_smooth,
-            spline_smooth_input: format!("{:.3}", spline_smooth),
-            window_width: 800,
-            window_height: 800,
+            spline_smooth_input: format!("{spline_smooth:.3}"),
+            window_width: 1000,
+            multi_chart,
         }
     }
 
-    /// Convert the floating-point sampling period into an `iced::time::Duration`
-    /// for scheduling the ticker subscription.
+    /// Convert the floating-point sampling period into an `iced::time::Duration`.
     fn sample_period(&self) -> Duration {
         let ms = (self.sample_period_sec.max(0.01) * 1000.0).round() as u64;
         Duration::from_millis(ms)
     }
 
-    /// Re-sizes (and trims) the ring buffers to match the latest sampling
-    /// period and visible window span. Keeps the memory buffer in sync with the
-    /// per-CPU buffers.
+    /// Apply a new validated refresh rate (clamped to `MINIMUM_CPU_UPDATE_INTERVAL`).
+    fn set_sample_period(&mut self, val: f32) {
+        let min_sec = MINIMUM_CPU_UPDATE_INTERVAL.as_secs_f32();
+        let clamped = val.max(min_sec);
+        let rounded = (clamped * 100.0).round() / 100.0;
+        self.sample_period_sec = rounded;
+        self.sample_period_input = format!("{rounded:.2}");
+        self.apply_new_capacity();
+        self.rebuild_charts();
+    }
+
+    /// Resize and trim all rolling buffers to match the current period and window span.
     fn apply_new_capacity(&mut self) {
         let cap = capacity_for(self.sample_period_sec, self.window_time_span);
+        while self.timestamps.len() > cap {
+            self.timestamps.pop_front();
+        }
+        if self.timestamps.capacity() < cap + 1 {
+            self.timestamps.reserve(cap + 1 - self.timestamps.capacity());
+        }
+
         for buf in &mut self.cpu_data {
             while buf.len() > cap {
                 buf.pop_front();
@@ -232,7 +254,7 @@ impl MonitorState {
                 buf.reserve(cap + 1 - buf.capacity());
             }
         }
-        // keep mem_data in sync
+
         while self.mem_data.len() > cap {
             self.mem_data.pop_front();
         }
@@ -240,83 +262,174 @@ impl MonitorState {
             self.mem_data.reserve(cap + 1 - self.mem_data.capacity());
         }
     }
+
+    /// Rebuild both `cartesius` tiles from the current rolling buffers and display settings.
+    fn rebuild_charts(&mut self) {
+        let latest_t = self.timestamps.back().copied().unwrap_or(0.0);
+        let x_max = latest_t;
+        let x_min = x_max - self.window_time_span;
+
+        // --- CPU chart series ---
+        let mut cpu_series = Vec::new();
+        let total_cpus = self.cpu_data.len();
+
+        if !self.show_mean_only {
+            for (i, buf) in self.cpu_data.iter().enumerate() {
+                let pts = build_curve_points(
+                    &self.timestamps,
+                    buf,
+                    self.show_spline,
+                    self.spline_smooth,
+                );
+                // Empty label omits individual cores from the legend to keep it uncluttered.
+                let series = Series::new(
+                    "",
+                    SeriesStyle::Line {
+                        width: CORE_LINE_WIDTH,
+                        color: Some(series_color_rgb(i, total_cpus)),
+                    },
+                )
+                .with_points(pts);
+                cpu_series.push(series);
+            }
+        }
+
+        if let Some(mean_vals) = compute_mean_series(&self.cpu_data) {
+            let pts = build_curve_points(
+                &self.timestamps,
+                &mean_vals,
+                self.show_spline,
+                self.spline_smooth,
+            );
+            let mean_series = Series::new(
+                "Mean CPU",
+                SeriesStyle::Line {
+                    width: MEAN_LINE_WIDTH,
+                    color: Some(MEAN_LINE_COLOR),
+                },
+            )
+            .with_points(pts);
+            cpu_series.push(mean_series);
+        }
+
+        let _ = self.multi_chart.update_chart(CPU_TILE_IDX, |chart| {
+            *chart = build_single_chart("CPU Usage (%)", x_min, x_max, cpu_series);
+        });
+
+        // --- Memory chart series ---
+        let mem_pts = build_curve_points(
+            &self.timestamps,
+            &self.mem_data,
+            self.show_spline,
+            self.spline_smooth,
+        );
+        let mem_series = vec![
+            Series::new(
+                "Memory",
+                SeriesStyle::Line {
+                    width: MEAN_LINE_WIDTH,
+                    color: Some(MEAN_LINE_COLOR),
+                },
+            )
+            .with_points(mem_pts),
+        ];
+
+        let _ = self.multi_chart.update_chart(MEM_TILE_IDX, |chart| {
+            *chart = build_single_chart("Memory Usage (%)", x_min, x_max, mem_series);
+        });
+    }
 }
 
 /* --------------------- update --------------------- */
 
-/// Central update function handling all `MonitorMessage`s. Mutates state and
-/// returns any follow-up `Task` (such as focus changes); most branches return
-/// `Task::none()` as the app is driven primarily by subscriptions and immediate
-/// state changes.
+/// Central update function handling all [`MonitorMessage`]s.
 fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMessage> {
     match message {
-        MonitorMessage::RefreshRateChanged(val) => {
-            // Clamp to two decimals for stable rendering & logging.
-            let new_val = (val * 100.0).round() / 100.0;
-            state.sample_period_sec = new_val;
-            state.apply_new_capacity();
-        }
         MonitorMessage::Tick => {
-            // Sample CPUs and memory on each tick.
             state.sys.refresh_cpu_usage();
             state.sys.refresh_memory();
-            let total = state.sys.total_memory() as f32; // KiB
-            let used = state.sys.used_memory() as f32; // KiB
-            if total > 0.0 {
-                // Convert to percent and ring-buffer it.
-                let mem_pct = ((used / total) * 100.0).clamp(Y_MIN, Y_MAX);
-                let cap = capacity_for(state.sample_period_sec, state.window_time_span);
-                if state.mem_data.len() == cap {
-                    state.mem_data.pop_front();
-                }
-                state.mem_data.push_back(mem_pct);
-            }
-
-            let cpus = state.sys.cpus();
-            let cpu_count = cpus.len();
 
             let cap = capacity_for(state.sample_period_sec, state.window_time_span);
-            for (i, _item) in cpus.iter().enumerate().take(cpu_count) {
-                let y = cpus[i].cpu_usage().clamp(Y_MIN, Y_MAX);
-                let buf = &mut state.cpu_data[i];
-                if buf.len() == cap {
+
+            // Guarantee strictly increasing timestamps for spline fitting.
+            let raw_t = state.start_time.elapsed().as_secs_f32();
+            let t = match state.timestamps.back().copied() {
+                Some(prev) if raw_t <= prev => prev + 1e-4,
+                _ => raw_t,
+            };
+            if state.timestamps.len() >= cap {
+                state.timestamps.pop_front();
+            }
+            state.timestamps.push_back(t);
+
+            let total = state.sys.total_memory() as f32;
+            let used = state.sys.used_memory() as f32;
+            let mem_pct = if total > 0.0 {
+                ((used / total) * 100.0).clamp(Y_MIN, Y_MAX)
+            } else {
+                0.0
+            };
+            if state.mem_data.len() >= cap {
+                state.mem_data.pop_front();
+            }
+            state.mem_data.push_back(mem_pct);
+
+            let cpus = state.sys.cpus();
+            for (buf, cpu) in state.cpu_data.iter_mut().zip(cpus.iter()) {
+                let y = cpu.cpu_usage().clamp(Y_MIN, Y_MAX);
+                if buf.len() >= cap {
                     buf.pop_front();
                 }
                 buf.push_back(y);
             }
 
-            state.sample_idx += 1;
+            state.rebuild_charts();
         }
 
         MonitorMessage::IcedEvent(Event::Window(window::Event::Resized(size))) => {
-            // Track latest window dimensions to adapt layout & canvas height.
             state.window_width = size.width as u32;
-            state.window_height = size.height as u32;
         }
 
         MonitorMessage::IcedEvent(Event::Keyboard(keyboard::Event::KeyPressed {
-            key,
+            key: keyboard::Key::Named(Named::Tab),
             modifiers,
             ..
         })) => {
-            use iced::keyboard::Key;
-
-            if key == Key::Named(Named::Tab) {
-                // Cycle focus among text inputs with Tab / Shift+Tab.
-                return if modifiers.shift() {
-                    focus_previous()
-                } else {
-                    focus_next()
-                };
-            }
+            return if modifiers.shift() {
+                focus_previous()
+            } else {
+                focus_next()
+            };
         }
 
         MonitorMessage::ToggleMeanOnly => {
             state.show_mean_only = !state.show_mean_only;
+            state.rebuild_charts();
         }
 
         MonitorMessage::ToggleSpline => {
             state.show_spline = !state.show_spline;
+            state.rebuild_charts();
+        }
+
+        MonitorMessage::DecreaseRefreshRate => {
+            state.set_sample_period(state.sample_period_sec - REFRESH_RATE_STEP_SEC);
+        }
+
+        MonitorMessage::IncreaseRefreshRate => {
+            state.set_sample_period(state.sample_period_sec + REFRESH_RATE_STEP_SEC);
+        }
+
+        MonitorMessage::RefreshRateChanged(s) => {
+            state.sample_period_input = s;
+        }
+
+        MonitorMessage::RefreshRateSubmit => {
+            if let Ok(val) = state.sample_period_input.trim().parse::<f32>() {
+                state.set_sample_period(val);
+            } else {
+                state.sample_period_input = format!("{:.2}", state.sample_period_sec);
+            }
         }
 
         MonitorMessage::WindowTimeSpanChanged(s) => {
@@ -324,12 +437,14 @@ fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMess
         }
 
         MonitorMessage::WindowTimeSpanSubmit => {
-            // Validate and apply new window length.
             if let Ok(mut w) = state.window_time_span_input.trim().parse::<f32>() {
-                w = w.max(1.0); // minimal sensible window
+                w = w.max(1.0);
                 state.window_time_span = w;
                 state.apply_new_capacity();
-                state.window_time_span_input = format!("{:.1}", w);
+                state.window_time_span_input = format!("{w:.1}");
+                state.rebuild_charts();
+            } else {
+                state.window_time_span_input = format!("{:.1}", state.window_time_span);
             }
         }
 
@@ -338,25 +453,26 @@ fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMess
         }
 
         MonitorMessage::SplineSmoothSubmit => {
-            // Clamp smoothness to [0, 1] for the cubic smoothing spline.
-            if let Ok(mut s) = state.spline_smooth_input.trim().parse::<f32>() {
-                s = s.min(1.0);
-                s = s.max(0.0);
-                state.spline_smooth = s;
-                state.spline_smooth_input = format!("{:.3}", s);
+            if let Ok(s) = state.spline_smooth_input.trim().parse::<f32>() {
+                let clamped = s.clamp(0.0, 1.0);
+                state.spline_smooth = clamped;
+                state.spline_smooth_input = format!("{clamped:.3}");
+                state.rebuild_charts();
+            } else {
+                state.spline_smooth_input = format!("{:.3}", state.spline_smooth);
             }
         }
+
         _ => {}
     }
+
     Task::none()
 }
 
 /* ---------------------- view ---------------------- */
 
-/// Declarative UI composition. Builds the control row/column (depending on
-/// width), then two `Canvas` widgets which use the same `LineChart` program.
+/// Declarative UI composition: adaptive toolbar above the `cartesius` [`MultiChart`].
 fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
-    // build the individual widgets once
     let btn_mean = button(text(if state.show_mean_only {
         "All cpu"
     } else {
@@ -375,6 +491,27 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
     .width(Length::Fixed(BUTTON_W))
     .height(Length::Fixed(BUTTON_H));
 
+    let btn_rate_dec = button(text("−"))
+        .on_press(MonitorMessage::DecreaseRefreshRate)
+        .width(Length::Fixed(STEP_BTN_W))
+        .height(Length::Fixed(BUTTON_H));
+
+    let inp_rate = text_input("0.50", &state.sample_period_input)
+        .on_input(MonitorMessage::RefreshRateChanged)
+        .on_submit(MonitorMessage::RefreshRateSubmit)
+        .padding(INPUT_PAD)
+        .size(INPUT_FONT_PX)
+        .width(Length::Fixed(INPUT_W));
+
+    let btn_rate_inc = button(text("+"))
+        .on_press(MonitorMessage::IncreaseRefreshRate)
+        .width(Length::Fixed(STEP_BTN_W))
+        .height(Length::Fixed(BUTTON_H));
+
+    let refresh_control = row![btn_rate_dec, inp_rate, btn_rate_inc]
+        .spacing(4)
+        .align_y(Vertical::Center);
+
     let inp_window = text_input("60.0", &state.window_time_span_input)
         .on_input(MonitorMessage::WindowTimeSpanChanged)
         .on_submit(MonitorMessage::WindowTimeSpanSubmit)
@@ -389,30 +526,17 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         .size(INPUT_FONT_PX)
         .width(Length::Fixed(INPUT_W));
 
-    // fixed-width label helper
-    let lbl = |s: &str| -> iced::Element<'static, MonitorMessage> {
-        iced::widget::text(s.to_owned())
-            .width(iced::Length::Fixed(LABEL_W))
-            .into()
+    let lbl = |s: &str| -> Element<'static, MonitorMessage> {
+        text(s.to_owned()).width(Length::Fixed(LABEL_W)).into()
     };
-    let label_refresh_rate = lbl("refresh rate (s):");
-    let refresh_rate = number_input(
-        &state.sample_period_sec,
-        MINIMUM_CPU_UPDATE_INTERVAL.as_secs_f32()..,
-        MonitorMessage::RefreshRateChanged,
-    )
-    .style(number_input::number_input::primary)
-    .step(0.1);
 
-    // layout: compact if window width is small
     let compact = state.window_width < 980;
-
-    let controls: Element<_> = if compact {
+    let controls: Element<'_, MonitorMessage> = if compact {
         column![
             row![btn_mean, btn_spline]
                 .spacing(8)
                 .align_y(Vertical::Center),
-            row![label_refresh_rate, refresh_rate]
+            row![lbl("refresh rate (s):"), refresh_control]
                 .spacing(8)
                 .align_y(Vertical::Center),
             row![lbl("window (s):"), inp_window]
@@ -428,492 +552,123 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         row![
             btn_mean,
             btn_spline,
-            text("  refresh rate (s): "),
-            refresh_rate,
-            text("  window (s): "),
+            text("refresh (s):"),
+            refresh_control,
+            text("window (s):"),
             inp_window,
-            text("  smooth: "),
+            text("smooth:"),
             inp_smooth,
         ]
-        .spacing(12)
+        .spacing(10)
+        .align_y(Vertical::Center)
         .into()
     };
 
-    // Build charts from shared LineChart
-    let cpu_chart = LineChart {
-        series: state.cpu_data.iter().map(SeriesView::new).collect(),
-        sample_idx: state.sample_idx,
-        sample_period_sec: state.sample_period_sec,
-        window_time_span: state.window_time_span,
-        show_spline: state.show_spline,
-        spline_smooth: state.spline_smooth,
-        show_mean_only: state.show_mean_only,
-        draw_mean: true,
-        title: Some("CPU Usage (%)"),
-    };
+    let charts = container(state.multi_chart.to_element())
+        .width(Length::Fill)
+        .height(Length::Fill);
 
-    let mem_chart = LineChart {
-        series: vec![SeriesView::new(&state.mem_data)], // single series
-        sample_idx: state.sample_idx,
-        sample_period_sec: state.sample_period_sec,
-        window_time_span: state.window_time_span,
-        show_spline: state.show_spline,
-        spline_smooth: state.spline_smooth,
-        show_mean_only: false, // irrelevant for single series
-        draw_mean: true,       // draw as a thick line
-        title: Some("Memory Usage (%)"),
-    };
-
-    column![
-        controls,
-        Canvas::new(cpu_chart)
-            .width(Length::Fill)
-            .height(Length::Fixed(
-                (state.window_height as f32 * 0.45).max(200.0)
-            )),
-        Canvas::new(mem_chart)
-            .width(Length::Fill)
-            .height(Length::Fixed(
-                (state.window_height as f32 * 0.45).max(200.0)
-            )),
-    ]
-    .padding(16)
-    .into()
+    column![controls, charts]
+        .spacing(12)
+        .padding(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
-/* -------------------- canvas (generic) ---------------------- */
+/* -------------------- chart helpers ---------------------- */
 
-/// Read-only view over a right-aligned numeric series (VecDeque<f32>).
-#[derive(Clone, Copy)]
-struct SeriesView<'a> {
-    buf: &'a VecDeque<f32>,
-}
-impl<'a> SeriesView<'a> {
-    fn new(buf: &'a VecDeque<f32>) -> Self {
-        Self { buf }
-    }
-    #[inline]
-    fn len(&self) -> usize {
-        self.buf.len()
-    }
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-    /// Access j-th point from the left (0..len-1).
-    #[inline]
-    fn at(&self, j: usize) -> f32 {
-        self.buf[j]
-    }
+/// Construct a styled [`SingleChart`] with fixed 0–100% Y bounds, sliding X bounds,
+/// and synchronized X-axis interaction.
+fn build_single_chart(
+    title: &str,
+    x_min: f32,
+    x_max: f32,
+    series: Vec<Series>,
+) -> SingleChart {
+    SingleChart::new(title)
+        .series(series)
+        .x_label("Time (s)")
+        .y_label("Usage (%)")
+        .with_x_min(x_min)
+        .with_x_max(x_max)
+        .with_y_min(Y_MIN)
+        .with_y_max(Y_MAX)
+        .with_linked_x_group(LINKED_X_GROUP)
+        .with_legend_position(LegendPosition::UpperLeft)
+        .with_y_label_area_size(58)
 }
 
-/// Canvas program that draws one or more time-series as lines with optional
-/// smoothing splines, time-based ticks, and an optional emphasized mean line.
-struct LineChart<'a> {
-    /// One entry per series (CPU cores or just memory as a single series).
-    series: Vec<SeriesView<'a>>,
-    /// Global sample counter at render time.
-    sample_idx: u64,
-    /// Sampling period in seconds.
-    sample_period_sec: f32,
-    /// Visible window length in seconds.
-    window_time_span: f32,
-    /// If `true`, draw splines where possible; otherwise draw polylines.
+/// Compute the pointwise mean across all non-empty CPU series, right-aligned to the
+/// shortest active buffer.
+fn compute_mean_series(series_list: &[VecDeque<f32>]) -> Option<VecDeque<f32>> {
+    let active: Vec<&VecDeque<f32>> = series_list.iter().filter(|s| !s.is_empty()).collect();
+    if active.is_empty() {
+        return None;
+    }
+
+    let min_len = active.iter().map(|s| s.len()).min()?;
+    if min_len == 0 {
+        return None;
+    }
+
+    let denom = active.len() as f32;
+    let mut mean = VecDeque::with_capacity(min_len);
+    for j in 0..min_len {
+        let sum: f32 = active.iter().map(|s| s[s.len() - min_len + j]).sum();
+        mean.push_back(sum / denom);
+    }
+    Some(mean)
+}
+
+/// Convert a `(timestamps, values)` pair into [`PointData`] points, optionally applying
+/// a cubic smoothing spline via `spline-approx`.
+fn build_curve_points(
+    timestamps: &VecDeque<f32>,
+    values: &VecDeque<f32>,
     show_spline: bool,
-    /// Spline smoothness parameter.
     spline_smooth: f32,
-    /// If `true`, only draw the mean (hide individual series).
-    show_mean_only: bool,
-    /// Whether to draw the emphasized mean line.
-    draw_mean: bool,
-    /// Optional chart title.
-    title: Option<&'static str>,
-}
-
-impl<'a> Program<MonitorMessage> for LineChart<'a> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
-        theme: &Theme,
-        bounds: iced::Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let bg = theme.palette().background;
-        let fg = theme.palette().text;
-
-        // background
-        frame.fill_rectangle([0.0, 0.0].into(), frame.size(), bg);
-
-        // plot area with padding
-        let pad = 32.0;
-        let origin = iced::Point::new(pad, pad);
-        let size = iced::Size::new(
-            (frame.width() - pad * 2.0).max(50.0),
-            (frame.height() - pad * 2.0).max(50.0),
-        );
-
-        // translate to plot origin
-        frame.translate(iced::Vector::new(origin.x, origin.y));
-
-        // optional title
-        if let Some(title) = self.title {
-            frame.fill_text(Text {
-                content: title.to_string(),
-                position: iced::Point::new(0.0, -10.0),
-                color: fg,
-                size: iced::Pixels(14.0),
-                horizontal_alignment: Horizontal::Left,
-                vertical_alignment: Vertical::Bottom,
-                ..Default::default()
-            });
-        }
-
-        // axes and border
-        let w = size.width;
-        let h = size.height;
-
-        let y0 = map_y(0.0, h);
-        frame.stroke(
-            &IcedPath::line(iced::Point::new(0.0, y0), iced::Point::new(w, y0)),
-            Stroke {
-                width: 1.0,
-                style: Style::Solid(iced::Color { a: 0.25, ..fg }),
-                ..Default::default()
-            },
-        );
-        frame.stroke(
-            &IcedPath::rectangle(iced::Point::ORIGIN, size),
-            Stroke {
-                width: 1.0,
-                style: Style::Solid(iced::Color { a: 0.4, ..fg }),
-                ..Default::default()
-            },
-        );
-
-        // horizontal grid lines at 20%, 40%, 60%, 80%, 100% + labels
-        for pct in (20..=100).step_by(20) {
-            let y = map_y(pct as f32, h);
-            frame.stroke(
-                &IcedPath::line(iced::Point::new(0.0, y), iced::Point::new(w, y)),
-                Stroke {
-                    width: 1.0,
-                    style: Style::Solid(iced::Color { a: 0.12, ..fg }),
-                    ..Default::default()
-                },
-            );
-            frame.fill_text(Text {
-                content: format!("{}%", pct),
-                position: iced::Point::new(-6.0, y),
-                color: iced::Color { a: 0.6, ..fg },
-                size: iced::Pixels(11.0),
-                horizontal_alignment: Horizontal::Right,
-                vertical_alignment: Vertical::Center,
-                ..Default::default()
-            });
-        }
-
-        // fixed spacing across dynamic capacity, right-aligned
-        let cap = capacity_for(self.sample_period_sec, self.window_time_span);
-        let dx = if cap > 1 { w / ((cap as f32) - 1.0) } else { w };
-
-        // --- X-axis ticks & labels (time-based) ---
-        let n_anchor = self
-            .series
-            .iter()
-            .find(|s| !s.is_empty())
-            .map(|s| s.len())
-            .unwrap_or(0);
-
-        if n_anchor >= 2 {
-            // right-align current window of n samples
-            let start_x = w - ((n_anchor as f32 - 1.0) * dx);
-            let bottom_y = h;
-
-            // absolute sample index at the leftmost visible column
-            let left_index = self
-                .sample_idx
-                .saturating_sub((n_anchor as u64).saturating_sub(1));
-
-            let sps = (1.0 / self.sample_period_sec).round() as u64;
-            let minor_every = (MINOR_TICK_EVERY_S as u64) * sps.max(1);
-            let major_every = (MAJOR_TICK_EVERY_S as u64) * sps.max(1);
-
-            // first minor tick that aligns with a column
-            let first_minor_i = {
-                let rem = left_index % minor_every;
-                if rem == 0 {
-                    0
-                } else {
-                    (minor_every - rem) as usize
-                }
-            };
-
-            let mut i = first_minor_i;
-            while i < n_anchor {
-                let global = left_index + i as u64;
-                let x = start_x + (i as f32) * dx;
-
-                // minor tick
-                frame.stroke(
-                    &IcedPath::line(
-                        iced::Point::new(x, bottom_y - 6.0),
-                        iced::Point::new(x, bottom_y),
-                    ),
-                    Stroke {
-                        width: 1.0,
-                        style: Style::Solid(iced::Color { a: 0.35, ..fg }),
-                        ..Default::default()
-                    },
-                );
-
-                // major tick + grid + label
-                if major_every != 0 && global % major_every == 0 {
-                    frame.stroke(
-                        &IcedPath::line(
-                            iced::Point::new(x, bottom_y - 10.0),
-                            iced::Point::new(x, bottom_y),
-                        ),
-                        Stroke {
-                            width: 1.0,
-                            style: Style::Solid(iced::Color { a: 0.65, ..fg }),
-                            ..Default::default()
-                        },
-                    );
-                    frame.stroke(
-                        &IcedPath::line(iced::Point::new(x, 0.0), iced::Point::new(x, h)),
-                        Stroke {
-                            width: 1.0,
-                            style: Style::Solid(iced::Color { a: 0.12, ..fg }),
-                            ..Default::default()
-                        },
-                    );
-
-                    let secs = (global as f32 * self.sample_period_sec).round() as u64;
-                    let mm = secs / 60;
-                    let ss = secs % 60;
-                    frame.fill_text(Text {
-                        content: format!("{:02}:{:02}", mm, ss),
-                        position: iced::Point::new(x, bottom_y + 14.0),
-                        color: fg,
-                        size: iced::Pixels(12.0),
-                        horizontal_alignment: Horizontal::Center,
-                        vertical_alignment: Vertical::Top,
-                        ..Default::default()
-                    });
-                }
-
-                i += minor_every as usize;
-            }
-        }
-
-        // --- per-series (render with spline or straight) ---
-        if !self.show_mean_only {
-            let total_series = self.series.len().max(1);
-            for (i, s) in self.series.iter().enumerate() {
-                let n = s.len();
-                if n < 2 {
-                    continue;
-                }
-
-                let color = series_color(i, total_series);
-                // right-align current series
-                let start_x = w - ((n as f32 - 1.0) * dx);
-
-                let drew_spline = if self.show_spline && n >= SPLINE_MIN_POINTS {
-                    let x: Vec<f32> = (0..n).map(|k| k as f32).collect();
-                    let y: Vec<f32> = (0..n).map(|k| s.at(k)).collect();
-
-                    if let Ok(spline) = CubicSmoothingSpline::new(&x, &y)
-                        .with_smooth(self.spline_smooth)
-                        .fit()
-                    {
-                        let m = ((n - 1) * SPLINE_UPSAMPLE).max(2);
-                        let xi = Array1::linspace(0.0, (n - 1) as f32, m);
-
-                        if let Ok(yi) = spline.eval_1d(&xi) {
-                            let step_x = ((n as f32 - 1.0) * dx) / ((m as f32) - 1.0);
-                            let path = IcedPath::new(|p| {
-                                for j in 0..m {
-                                    let x_px = start_x + (j as f32) * step_x;
-                                    let y_px = map_y(yi[j].clamp(Y_MIN, Y_MAX), h);
-                                    let pt = iced::Point::new(x_px, y_px);
-                                    if j == 0 {
-                                        p.move_to(pt);
-                                    } else {
-                                        p.line_to(pt);
-                                    }
-                                }
-                            });
-                            frame.stroke(
-                                &path,
-                                Stroke {
-                                    width: 1.2,
-                                    style: Style::Solid(color),
-                                    ..Default::default()
-                                },
-                            );
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if !drew_spline {
-                    // straight polyline through samples
-                    let path = IcedPath::new(|p| {
-                        let mut first = true;
-                        for j in 0..n {
-                            let x_px = start_x + (j as f32) * dx;
-                            let y_px = map_y(s.at(j), h);
-                            let pt = iced::Point::new(x_px, y_px);
-                            if first {
-                                p.move_to(pt);
-                                first = false;
-                            } else {
-                                p.line_to(pt);
-                            }
-                        }
-                    });
-                    frame.stroke(
-                        &path,
-                        Stroke {
-                            width: 1.2,
-                            style: Style::Solid(color),
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-        }
-
-        // --- mean line (thicker), across all active series ---
-        if self.draw_mean {
-            let active: Vec<_> = self.series.iter().filter(|s| !s.is_empty()).collect();
-            let k = active.len();
-            if k > 0 {
-                // use common right-aligned window
-                let min_len = active.iter().map(|s| s.len()).min().unwrap_or(0);
-                if min_len >= 2 {
-                    // build mean vector (f32), aligned to the right edge
-                    let mut mean: Vec<f32> = Vec::with_capacity(min_len);
-                    for j in 0..min_len {
-                        let mut sum = 0.0f32;
-                        for s in &active {
-                            sum += s.at(s.len() - min_len + j);
-                        }
-                        mean.push(sum / (k as f32));
-                    }
-
-                    let start_x_mean = w - ((min_len as f32 - 1.0) * dx);
-
-                    let drew_spline_mean = if self.show_spline && min_len >= SPLINE_MIN_POINTS {
-                        let x: Vec<f32> = (0..min_len).map(|i| i as f32).collect();
-                        if let Ok(spline) = CubicSmoothingSpline::new(&x, &mean)
-                            .with_smooth(self.spline_smooth)
-                            .fit()
-                        {
-                            let m = ((min_len - 1) * SPLINE_UPSAMPLE).max(2);
-                            let xi = Array1::linspace(0.0, (min_len - 1) as f32, m);
-                            if let Ok(yi) = spline.eval_1d(&xi) {
-                                let step_x = ((min_len as f32 - 1.0) * dx) / ((m as f32) - 1.0);
-                                let path = IcedPath::new(|p| {
-                                    for j in 0..m {
-                                        let x_px = start_x_mean + (j as f32) * step_x;
-                                        let y_px = map_y(yi[j].clamp(Y_MIN, Y_MAX), h);
-                                        let pt = iced::Point::new(x_px, y_px);
-                                        if j == 0 {
-                                            p.move_to(pt);
-                                        } else {
-                                            p.line_to(pt);
-                                        }
-                                    }
-                                });
-                                let mean_color = iced::Color { a: 0.95, ..fg };
-                                frame.stroke(
-                                    &path,
-                                    Stroke {
-                                        width: MEAN_LINE_WIDTH,
-                                        style: Style::Solid(mean_color),
-                                        ..Default::default()
-                                    },
-                                );
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-
-                    if !drew_spline_mean {
-                        // straight polyline through mean samples
-                        let path = IcedPath::new(|p| {
-                            for j in 0..min_len {
-                                let x_px = start_x_mean + (j as f32) * dx;
-                                let y_px = map_y(mean[j].clamp(Y_MIN, Y_MAX), h);
-                                let pt = iced::Point::new(x_px, y_px);
-                                if j == 0 {
-                                    p.move_to(pt);
-                                } else {
-                                    p.line_to(pt);
-                                }
-                            }
-                        });
-                        let mean_color = iced::Color { a: 0.95, ..fg };
-                        frame.stroke(
-                            &path,
-                            Stroke {
-                                width: MEAN_LINE_WIDTH,
-                                style: Style::Solid(mean_color),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        vec![frame.into_geometry()]
+) -> Vec<PointData> {
+    let n = timestamps.len().min(values.len());
+    if n == 0 {
+        return Vec::new();
     }
+
+    let t_offset = timestamps.len() - n;
+    let v_offset = values.len() - n;
+
+    let x: Vec<f32> = timestamps.iter().skip(t_offset).copied().collect();
+    let y: Vec<f32> = values.iter().skip(v_offset).copied().collect();
+
+    if show_spline
+        && n >= SPLINE_MIN_POINTS
+        && let Ok(spline) = CubicSmoothingSpline::new(&x, &y)
+            .with_smooth(spline_smooth)
+            .fit()
+    {
+        let m = ((n - 1) * SPLINE_UPSAMPLE).max(2);
+        let xi = Array1::linspace(x[0], x[n - 1], m);
+        if let Ok(yi) = spline.eval_1d(&xi) {
+            return xi
+                .iter()
+                .zip(yi.iter())
+                .map(|(&tx, &ty)| PointData::new(tx, ty.clamp(Y_MIN, Y_MAX)))
+                .collect();
+        }
+    }
+
+    x.into_iter()
+        .zip(y)
+        .map(|(tx, ty)| PointData::new(tx, ty.clamp(Y_MIN, Y_MAX)))
+        .collect()
 }
 
-/* -------------------- helpers ---------------------- */
-
-/// Map a data value in `[Y_MIN, Y_MAX]` to canvas Y-pixels with origin at the
-/// top-left; higher values map closer to the top border.
-fn map_y(v: f32, height: f32) -> f32 {
-    let t = (v - Y_MIN) / (Y_MAX - Y_MIN);
-    (1.0 - t) * height
-}
-
-/// Generate a visually distinct color for series `i` among `total` series using
-/// HSV hue rotation and fixed saturation/value.
-fn series_color(i: usize, total: usize) -> iced::Color {
-    let denom = total.max(1) as f32;
-    let h = (i as f32) / denom;
-    let s = 0.85;
-    let v = 0.95;
-    hsv_to_rgb(h, s, v)
-}
-
-/// Convert HSV to `iced::Color` in RGB space. Hue is in `[0,1)`.
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> iced::Color {
-    let hf = h * 6.0;
-    let c = v * s;
-    let x = c * (1.0 - ((hf % 2.0) - 1.0).abs());
-    let (r1, g1, b1) = match hf as i32 {
+/// Convert HSL (`h` in degrees `0..360`, `s` and `l` in `0..=1`) to an `[r, g, b]` triple.
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h as i32) / 60 {
         0 => (c, x, 0.0),
         1 => (x, c, 0.0),
         2 => (0.0, c, x),
@@ -921,28 +676,66 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> iced::Color {
         4 => (x, 0.0, c),
         _ => (c, 0.0, x),
     };
-    let m = v - c;
-    iced::Color::from_rgb(r1 + m, g1 + m, b1 + m)
+    [
+        ((r + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((g + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((b + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
 }
 
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+/// Generate a distinct RGB color for CPU series index `i` out of `total` series.
+fn series_color_rgb(i: usize, total: usize) -> [u8; 3] {
+    let hue = (i as f32) * (360.0 / (total.max(1) as f32));
+    hsl_to_rgb(hue % 360.0, 0.72, 0.50)
+}
 
+/// Resolve a bundled resource path relative to the macOS `.app` bundle's
+/// `Contents/Resources` directory, falling back to the relative path in dev runs.
 #[allow(dead_code)]
 fn resource_path(rel: impl AsRef<Path>) -> PathBuf {
-    // Path to the running executable
-    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    // If we’re inside My.app/Contents/MacOS, hop to Contents/Resources
-    if let Some(macos_dir) = exe.parent() {
-        if macos_dir.ends_with("MacOS") {
-            if let Some(contents_dir) = macos_dir.parent() {
-                let res = contents_dir.join("Resources");
-                return res.join(rel.as_ref());
-            }
-        }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return PathBuf::from(rel.as_ref()),
+    };
+
+    if let Some(macos_dir) = exe.parent()
+        && macos_dir.ends_with("MacOS")
+        && let Some(contents_dir) = macos_dir.parent()
+    {
+        return contents_dir.join("Resources").join(rel.as_ref());
     }
-    // Fallback for `cargo run`: use repo-relative path
+
     PathBuf::from(rel.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_covers_window_duration() {
+        assert_eq!(capacity_for(0.5, 60.0), 121);
+        assert_eq!(capacity_for(1.0, 10.0), 11);
+    }
+
+    #[test]
+    fn curve_points_clamp_and_smooth() {
+        let ts: VecDeque<f32> = [0.0, 1.0, 2.0, 3.0, 4.0].into_iter().collect();
+        let ys: VecDeque<f32> = [10.0, 25.0, 40.0, 30.0, 50.0].into_iter().collect();
+
+        let raw = build_curve_points(&ts, &ys, false, 1.0);
+        assert_eq!(raw.len(), 5);
+
+        let smooth = build_curve_points(&ts, &ys, true, 0.9);
+        assert_eq!(smooth.len(), 4 * SPLINE_UPSAMPLE);
+        assert!(smooth.iter().all(|p| (Y_MIN..=Y_MAX).contains(&p.y)));
+    }
+
+    #[test]
+    fn mean_series_averages_active_cores() {
+        let c0: VecDeque<f32> = [10.0, 20.0, 30.0].into_iter().collect();
+        let c1: VecDeque<f32> = [30.0, 40.0, 50.0].into_iter().collect();
+        let mean = compute_mean_series(&[c0, c1]).expect("non-empty mean");
+        assert_eq!(mean, VecDeque::from([20.0, 30.0, 40.0]));
+    }
 }
