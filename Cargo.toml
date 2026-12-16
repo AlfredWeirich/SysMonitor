@@ -2,10 +2,18 @@
 name = "sys_monitor"
 version = "0.3.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Real-time CPU, Memory, Network & Top-Processes system monitor built with iced and cartesius"
+readme = "Readme.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AlfredWeirich/SysMonitor"
+keywords = ["system-monitor", "cpu", "memory", "iced", "charts"]
+categories = ["gui", "visualization", "os"]
+exclude = ["assets/*", "icons/*", "artikel.md", "build_mac.sh"]
 
 [dependencies]
 iced = { version = "0.14", features = ["canvas", "image-without-codecs", "tokio"] }
-cartesius = "0.3"
+cartesius = "0.3.4"
 sysinfo = "0.37.0"
 ndarray = "0.17"
 spline-approx = "0.4"

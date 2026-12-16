@@ -164,3 +164,15 @@ xattr -d com.apple.quarantine /path/to/SysMonitor.app
 # Ensure the binary is executable
 chmod +x /path/to/SysMonitor.app/Contents/MacOS/monitor
 ```
+
+---
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
+
