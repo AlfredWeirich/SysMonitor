@@ -1,5 +1,8 @@
 /target
-/src/old/*
-Cargo.lock
 icons/*.png
 *.iconset
+artikel.md
+.DS_Store
+output.txt
+output2.txt
+output3.txt

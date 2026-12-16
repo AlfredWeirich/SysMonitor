@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Enable App Sandbox (Optional, needed for App Store) -->
+    <!-- <key>com.apple.security.app-sandbox</key>
+    <true/>  -->
+
+    <!-- Add this restricted entitlement to intentionally break the app -->
+    <!-- <key>aps-environment</key>
+    <string>development</string> --> 
+
+
+   <!-- If you ever do need your sandboxed application to read or write files outside of its own container (like having the user save a report to their Desktop, or open an external file), you will need to: -->
+    <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+
+
+    <!-- Allow the application to open network connections -->
+    <key>com.apple.security.network.client</key>
+    <false/>
+
+    <!-- Allow Just-In-Time compilation (often needed for rendering in GUI apps) -->
+    <key>com.apple.security.cs.allow-jit</key>
+    <false/>
+
+    <!-- Allow unsigned executable memory (sometimes needed by GUI frameworks/WGPU) -->
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <false/>
+
+    <!-- Disable library validation if you load third-party un-signed plugins -->
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <false/>
+</dict>
+</plist>

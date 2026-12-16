@@ -38,6 +38,21 @@ open target/release/bundle/osx/SysMonitor.app
 7. Quick ways to edit/check the plist
 /usr/libexec/PlistBuddy -c "Print" target/release/bundle/osx/SysMonitor.app/Contents/Info.plist
 
+**Note: Info.plist is sometimes compressed (binary format)**
+macOS often saves `.plist` files in a binary format (`bplist00`) to save space and speed up app launches.
+While Apple tools (`PlistBuddy`, Xcode) can read and write both formats automatically, the binary format looks like "garbage" in a normal text editor.
+
+You can easily read it in the terminal with `plutil`:
+```bash
+plutil -p target/release/bundle/osx/SysMonitor.app/Contents/Info.plist
+```
+
+Or you can convert it permanently to readable XML (e.g., to view it in VS Code):
+```bash
+plutil -convert xml1 target/release/bundle/osx/SysMonitor.app/Contents/Info.plist
+```
+*(You can also add this `plutil -convert xml1` command to your build script right before `codesign` to always keep it readable).*
+
 8. Check that the .icns is inside the bundle
 ls -l target/release/bundle/osx/SysMonitor.app/Contents/Resources
 
@@ -112,7 +127,26 @@ Read-only vs. writable data
 
 Put read-only assets in resources.
 
-For user-writable files (logs, settings), don’t write into the .app. Use a per-user directory like ~/Library/Application Support/SysMonitor/ (via the directories crate).
+For user-writable files (logs, settings), don’t write into the .app. Use a per-user directory like `~/Library/Application Support/SysMonitor/` (via the `directories` crate).
+
+** Running Apps Transferred via Mail / Downloaded from the Internet **
+If you send the `.app` bundle to yourself via email (or download it), macOS will apply a **Quarantine** flag to it (`com.apple.quarantine`). Additionally, the executable permissions inside the bundle might get stripped or macOS will force it into a strict sandbox that prevents execution.
+
+To fix this and run the app locally (e.g., from `/tmp` or `~/Downloads`), you must manually remove the quarantine flag and ensure the binary is executable:
+
+```bash
+# Remove the quarantine attribute
+xattr -d com.apple.quarantine /path/to/target/folder/SysMonitor.app
+
+# Ensure the main executable has execution rights
+chmod +x /path/to/target/folder/SysMonitor.app/Contents/MacOS/monitor
+```
+Only after running these commands will macOS allow the application to launch successfully without crashing or blocking it.
+
+**Zur Erklärung, was da genau passiert:**
+
+*   **Quarantäne (`com.apple.quarantine`):** Wenn eine Datei über das Internet (Browser, Mail, AirDrop) auf einen Mac geladen wird, markiert macOS diese Datei mit einem speziellen "Quarantäne"-Attribut. Wenn man versucht, das App-Bundle zu starten, greift das System ein. Da die App meistens noch nicht von Apple für die Verbreitung notarisiert wurde (wie von einem Entwickler-Account aus), verweigert Gatekeeper den Start oder zwingt die App in eine isolierte Sandbox, aus der sie sofort abstürzt, weil ihr die verlangten Berechtigungen fehlen. Durch `xattr -d com.apple.quarantine ...` heben wir diese Markierung auf.
+*   **Ausführungsrechte (`chmod +x`):** App-Bundles sind eigentlich nur normale Ordner. Beim Komprimieren (z. B. beim Zippen für eine E-Mail) oder dem Herunterladen gehen oft die Datei-Metadaten verloren – insbesondere das Flag, das macOS sagt, dass die darin enthaltene Datei `monitor` ein auszuführendes Programm ist und nicht etwa ein Textdokument. Ohne dieses Recht (`+x` für "eXecutable") weigert sich das Betriebssystem schlichtweg, die Befehle darin an den Prozessor weiterzugeben.
 
 ** if you want code sign and notarize it: thats an own chapter **
 Be in the Apple Developer Program!

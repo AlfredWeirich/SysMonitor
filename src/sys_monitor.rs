@@ -40,7 +40,7 @@ use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System};
 
 use ndarray::Array1;
 
-use tiny_spline_approx::CubicSmoothingSpline;
+use spline_approx::CubicSmoothingSpline;
 
 /* ---------------- configuration ---------------- */
 
@@ -96,9 +96,10 @@ fn capacity_for(sample_period_sec: f32, window_sec: f32) -> usize {
 /// subscriptions for the ticker (based on the current sampling period) and
 /// event relay. The `sysinfo` font is registered for consistent rendering.
 pub fn main() -> iced::Result {
-    // let icon_path = resource_path("assets/AppIcon.icns");
-    // let out=format!("IconPath: {:?}", icon_path);
-    // let _ =std::fs::write("/Users/fredi/Data/Projekte/Rust/250901_iced_sys_monitor/output.txt", out);
+    // Initialize Apple's Unified Logging System
+    let _ = oslog::OsLogger::new("eu.aweirich.sysmonitor")
+        .level_filter(log::LevelFilter::Debug)
+        .init();
 
     iced::application("CPU/Memory Usage Monitor", update, view)
         // dynamic subscription: follows state.sample_period()
@@ -728,12 +729,12 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
 
                     if let Ok(spline) = CubicSmoothingSpline::new(&x, &y)
                         .with_smooth(self.spline_smooth)
-                        .build()
+                        .fit()
                     {
                         let m = ((n - 1) * SPLINE_UPSAMPLE).max(2);
                         let xi = Array1::linspace(0.0, (n - 1) as f32, m);
 
-                        if let Ok(yi) = spline.approximate(&xi) {
+                        if let Ok(yi) = spline.eval_1d(&xi) {
                             let step_x = ((n as f32 - 1.0) * dx) / ((m as f32) - 1.0);
                             let path = IcedPath::new(|p| {
                                 for j in 0..m {
@@ -818,11 +819,11 @@ impl<'a> Program<MonitorMessage> for LineChart<'a> {
                         let x: Vec<f32> = (0..min_len).map(|i| i as f32).collect();
                         if let Ok(spline) = CubicSmoothingSpline::new(&x, &mean)
                             .with_smooth(self.spline_smooth)
-                            .build()
+                            .fit()
                         {
                             let m = ((min_len - 1) * SPLINE_UPSAMPLE).max(2);
                             let xi = Array1::linspace(0.0, (min_len - 1) as f32, m);
-                            if let Ok(yi) = spline.approximate(&xi) {
+                            if let Ok(yi) = spline.eval_1d(&xi) {
                                 let step_x = ((min_len as f32 - 1.0) * dx) / ((m as f32) - 1.0);
                                 let path = IcedPath::new(|p| {
                                     for j in 0..m {
