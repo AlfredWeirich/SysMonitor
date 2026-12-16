@@ -1,5 +1,7 @@
 # SysMonitor
 
+![SysMonitor demo](https://raw.githubusercontent.com/AlfredWeirich/SysMonitor/master/assets/Monitor.gif)
+
 A lightweight, real-time **CPU, Memory & Network usage monitor** written in Rust, built on top of [`iced`](https://github.com/iced-rs/iced) (`0.14`), [`cartesius`](https://github.com/AlfredWeirich/cartesius) (`0.3.4`), [`spline-approx`](https://github.com/AlfredWeirich/spline-approx) (`0.4`), and [`sysinfo`](https://github.com/GuillaumeGomez/sysinfo).
 
 ## Features
