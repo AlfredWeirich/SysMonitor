@@ -1,11 +1,13 @@
 # SysMonitor
 
-A lightweight, real-time **CPU & Memory usage monitor** written in Rust, built on top of [`iced`](https://github.com/iced-rs/iced) (`0.14`), [`cartesius`](https://github.com/AlfredWeirich/cartesius) (`0.3`), [`spline-approx`](https://github.com/AlfredWeirich/spline-approx) (`0.4`), and [`sysinfo`](https://github.com/GuillaumeGomez/sysinfo).
+A lightweight, real-time **CPU, Memory & Network usage monitor** written in Rust, built on top of [`iced`](https://github.com/iced-rs/iced) (`0.14`), [`cartesius`](https://github.com/AlfredWeirich/cartesius) (`0.3.4`), [`spline-approx`](https://github.com/AlfredWeirich/spline-approx) (`0.4`), and [`sysinfo`](https://github.com/GuillaumeGomez/sysinfo).
 
 ## Features
 
+- **IDE-style tabbed views:** Switch seamlessly between **CPU / Memory** and **Network** directly above the charts while both dashboards keep sampling in the background.
 - **Real-time CPU & Memory charts:** Stacked 2D charts showing individual CPU cores, an emphasized **Mean CPU** line, and overall **Memory** utilization (`0–100%`) in a right-aligned sliding time window.
-- **Interactive charts (`cartesius`):** Hover crosshairs with nearest-point tooltips, click-and-drag panning, scroll-wheel zoom (`Shift` = X only, `Alt`/`Option` = Y only), `Cmd`/`Ctrl` + drag box zoom, and double-click reset. Both charts share a synchronized X axis.
+- **Real-time Network throughput charts:** Stacked **Download (RX)** and **Upload (TX)** charts in KB/s (excluding loopback interfaces) with auto-scaled Y axes and a live RX/TX readout in the toolbar.
+- **Interactive charts (`cartesius`):** Hover crosshairs with nearest-point tooltips, click-and-drag panning, scroll-wheel zoom (`Shift` = X only, `Alt`/`Option` = Y only), `Cmd`/`Ctrl` + drag box zoom, and double-click reset. Each tab's charts share a synchronized X axis.
 - **Cubic smoothing splines (`spline-approx`):** Optional view-time curve smoothing with a live smoothness control (`0.0` = linear least-squares, `1.0` = exact natural cubic interpolation).
 - **Live controls:** Adjust refresh rate, sliding window duration, spline smoothing, and toggle between all CPU cores and mean-only view without restarting.
 - **macOS `.app` bundling:** Includes [`build_mac.sh`](build_mac.sh) and [`assets/Entitlements.plist`](assets/Entitlements.plist) for building a signed macOS app bundle (single-architecture or Universal Binary).
@@ -26,7 +28,9 @@ cargo test
 
 | Control | Description |
 | :--- | :--- |
-| **Mean only / All cpu** | Show only the mean CPU line or all individual cores plus mean. |
+| **CPU / Memory \| Network** | Switch between the CPU/Memory and Network throughput tabs. |
+| **Mean only / All cpu** | *(CPU / Memory tab)* Show only the mean CPU line or all individual cores plus mean. |
+| **RX / TX readout** | *(Network tab)* Live aggregate download and upload throughput (`KB/s` or `MB/s`). |
 | **Spline off / Spline on** | Toggle cubic smoothing spline rendering (`spline-approx`). |
 | **refresh (s)** (`−` / input / `+`) | Sampling interval in seconds (clamped to `sysinfo`'s minimum CPU update interval). |
 | **window (s)** | Visible sliding time window length in seconds. |

@@ -1,11 +1,13 @@
-//! CPU & Memory usage monitor built with `iced` 0.14 and `cartesius`.
+//! CPU, Memory & Network usage monitor built with `iced` 0.14 and `cartesius`.
 //!
-//! This program samples per-CPU utilization and overall memory usage using
-//! `sysinfo`, then renders two real-time interactive 2D charts (CPU and Memory)
-//! stacked vertically inside a `cartesius::MultiChart` with synchronized X axes.
+//! This program samples per-CPU utilization, overall memory usage, and network
+//! throughput (RX/TX) using `sysinfo`, then renders real-time interactive 2D
+//! charts across two tabs (`CPU / Memory` and `Network`) using
+//! `cartesius::MultiChart` with synchronized X axes.
 //!
 //! The UI provides controls for:
-//! - Toggling between showing all CPU cores vs. only the mean
+//! - Switching between **CPU / Memory** and **Network** tabs
+//! - Toggling between showing all CPU cores vs. only the mean (CPU tab)
 //! - Enabling/disabling cubic smoothing splines (`spline-approx`) for smoother curves
 //! - Adjusting the sampling period (refresh rate)
 //! - Adjusting the visible time window length
@@ -18,23 +20,25 @@ use std::time::Instant;
 use cartesius::{
     ChartTheme, GridItem, LegendPosition, MultiChart, PointData, Series, SeriesStyle, SingleChart,
 };
-use iced::alignment::Vertical;
+use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard;
 use iced::keyboard::key::Named;
 use iced::time::{self, Duration};
 use iced::widget::operation::{focus_next, focus_previous};
-use iced::widget::{button, column, container, row, text, text_input};
-use iced::{Element, Event, Length, Subscription, Task, window};
+use iced::widget::{Space, button, column, container, row, rule, text, text_input};
+use iced::{Color, Element, Event, Length, Subscription, Task, Theme, window};
 use ndarray::Array1;
 use spline_approx::CubicSmoothingSpline;
-use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System};
+use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, Networks, System};
 
 /* ---------------- configuration ---------------- */
 
-/// Lower bound of the charted Y-axis (percentage).
+/// Lower bound of percentage-based Y-axes (CPU & Memory).
 const Y_MIN: f32 = 0.0;
-/// Upper bound of the charted Y-axis (percentage).
+/// Upper bound of percentage-based Y-axes (CPU & Memory).
 const Y_MAX: f32 = 100.0;
+/// Minimum upper bound (KB/s) for network throughput charts so idle charts remain readable.
+const NET_MIN_Y_MAX_KBPS: f32 = 10.0;
 
 /// Default sampling period in seconds.
 const DEFAULT_SAMPLE_PERIOD_SEC: f32 = 0.5;
@@ -54,15 +58,28 @@ const DEFAULT_SPLINE_SMOOTH: f32 = 1.0;
 const CORE_LINE_WIDTH: u32 = 1;
 /// Stroke width (px) for the mean CPU line and the memory usage line.
 const MEAN_LINE_WIDTH: u32 = 3;
+/// Stroke width (px) for network RX/TX lines.
+const NET_LINE_WIDTH: u32 = 2;
 /// RGB color used for emphasized mean CPU and memory lines.
 const MEAN_LINE_COLOR: [u8; 3] = [30, 30, 30];
-/// Shared X-axis synchronization group connecting the CPU and Memory charts.
-const LINKED_X_GROUP: &str = "sys_monitor_time";
+/// RGB color used for network download (RX) throughput.
+const NET_RX_COLOR: [u8; 3] = [30, 136, 229];
+/// RGB color used for network upload (TX) throughput.
+const NET_TX_COLOR: [u8; 3] = [229, 90, 30];
 
-/// Tile index of the CPU chart inside [`MultiChart`].
+/// Shared X-axis synchronization group connecting the CPU and Memory charts.
+const LINKED_X_GROUP_SYS: &str = "sys_monitor_time";
+/// Shared X-axis synchronization group connecting the Download and Upload charts.
+const LINKED_X_GROUP_NET: &str = "sys_monitor_net_time";
+
+/// Tile index of the CPU chart inside `cpu_mem_chart`.
 const CPU_TILE_IDX: usize = 0;
-/// Tile index of the Memory chart inside [`MultiChart`].
+/// Tile index of the Memory chart inside `cpu_mem_chart`.
 const MEM_TILE_IDX: usize = 1;
+/// Tile index of the Download (RX) chart inside `net_chart`.
+const NET_RX_TILE_IDX: usize = 0;
+/// Tile index of the Upload (TX) chart inside `net_chart`.
+const NET_TX_TILE_IDX: usize = 1;
 
 // --- UI sizing ---
 /// Default button width in logical pixels.
@@ -95,7 +112,7 @@ pub fn main() -> iced::Result {
         .init();
 
     iced::application(MonitorState::new, update, view)
-        .title("CPU/Memory Usage Monitor")
+        .title("SysMonitor")
         .subscription(|state: &MonitorState| {
             Subscription::batch([
                 time::every(state.sample_period()).map(|_| MonitorMessage::Tick),
@@ -108,13 +125,24 @@ pub fn main() -> iced::Result {
 
 /* ---------------- state & messages ---------------- */
 
+/// Top-level navigation tabs in the monitor window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    /// Stacked CPU and Memory utilization charts.
+    CpuMemory,
+    /// Stacked Network Download (RX) and Upload (TX) throughput charts.
+    Network,
+}
+
 /// Messages representing all user and system events that mutate [`MonitorState`].
 #[derive(Debug, Clone)]
 enum MonitorMessage {
-    /// Periodic sampling tick for CPU and memory usage.
+    /// Periodic sampling tick for CPU, memory, and network usage.
     Tick,
     /// Relay of raw `iced` window and keyboard events.
     IcedEvent(Event),
+    /// Switch the active view tab.
+    SelectTab(ActiveTab),
     /// Toggle between all CPU cores and mean-only display.
     ToggleMeanOnly,
     /// Toggle cubic smoothing spline rendering on/off.
@@ -137,11 +165,15 @@ enum MonitorMessage {
     SplineSmoothSubmit,
 }
 
-/// Application state holding `sysinfo` handle, rolling time-series buffers,
-/// UI controls, and the `cartesius` [`MultiChart`] widget.
+/// Application state holding `sysinfo` handles, rolling time-series buffers,
+/// UI controls, and one `cartesius` [`MultiChart`] per tab.
 struct MonitorState {
-    /// `sysinfo` system inspector.
+    /// Currently visible tab.
+    active_tab: ActiveTab,
+    /// `sysinfo` system inspector for CPU & memory.
     sys: System,
+    /// `sysinfo` network interface inspector for RX/TX throughput.
+    networks: Networks,
     /// Monotonic start instant used to derive elapsed sample timestamps (seconds).
     start_time: Instant,
     /// Elapsed timestamps (in seconds) corresponding to each sample column.
@@ -150,6 +182,10 @@ struct MonitorState {
     cpu_data: Vec<VecDeque<f32>>,
     /// Memory utilization rolling buffer (`0..=100`).
     mem_data: VecDeque<f32>,
+    /// Network download throughput rolling buffer (KB/s).
+    net_rx_data: VecDeque<f32>,
+    /// Network upload throughput rolling buffer (KB/s).
+    net_tx_data: VecDeque<f32>,
     /// If `true`, hide individual CPU cores and render only the mean line.
     show_mean_only: bool,
     /// If `true`, smooth curves with `spline-approx` before pushing to `cartesius`.
@@ -168,18 +204,22 @@ struct MonitorState {
     spline_smooth_input: String,
     /// Latest known window width in pixels (used for compact/wide toolbar layout).
     window_width: u32,
-    /// Two-tile vertical `cartesius` dashboard (CPU top, Memory bottom).
-    multi_chart: MultiChart,
+    /// Two-tile vertical `cartesius` dashboard for the CPU / Memory tab.
+    cpu_mem_chart: MultiChart,
+    /// Two-tile vertical `cartesius` dashboard for the Network tab.
+    net_chart: MultiChart,
 }
 
 impl MonitorState {
-    /// Initialize the state, warm up `sysinfo`, and build the initial [`MultiChart`].
+    /// Initialize the state, warm up `sysinfo`, and build the initial [`MultiChart`]s.
     fn new() -> Self {
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
         sys.refresh_cpu_usage();
         sys.refresh_memory();
+
+        let networks = Networks::new_with_refreshed_list();
 
         let sample_period_sec = DEFAULT_SAMPLE_PERIOD_SEC;
         let window_time_span = DEFAULT_WINDOW_TIME_SPAN_SEC;
@@ -191,21 +231,70 @@ impl MonitorState {
             .map(|_| VecDeque::with_capacity(cap + 1))
             .collect();
 
-        let cpu_chart = build_single_chart("CPU Usage (%)", -window_time_span, 0.0, Vec::new());
-        let mem_chart = build_single_chart("Memory Usage (%)", -window_time_span, 0.0, Vec::new());
-        let multi_chart = MultiChart::new(vec![
+        let cpu_chart = build_single_chart(
+            "CPU Usage (%)",
+            "Usage (%)",
+            -window_time_span,
+            0.0,
+            Y_MIN,
+            Y_MAX,
+            LINKED_X_GROUP_SYS,
+            Vec::new(),
+        );
+        let mem_chart = build_single_chart(
+            "Memory Usage (%)",
+            "Usage (%)",
+            -window_time_span,
+            0.0,
+            Y_MIN,
+            Y_MAX,
+            LINKED_X_GROUP_SYS,
+            Vec::new(),
+        );
+        let cpu_mem_chart = MultiChart::new(vec![
             GridItem::from(cpu_chart),
             GridItem::from(mem_chart),
         ])
         .with_grid(2, 1)
         .with_theme(ChartTheme::light());
 
+        let rx_chart = build_single_chart(
+            "Network Download (RX)",
+            "KB/s",
+            -window_time_span,
+            0.0,
+            0.0,
+            NET_MIN_Y_MAX_KBPS,
+            LINKED_X_GROUP_NET,
+            Vec::new(),
+        );
+        let tx_chart = build_single_chart(
+            "Network Upload (TX)",
+            "KB/s",
+            -window_time_span,
+            0.0,
+            0.0,
+            NET_MIN_Y_MAX_KBPS,
+            LINKED_X_GROUP_NET,
+            Vec::new(),
+        );
+        let net_chart = MultiChart::new(vec![
+            GridItem::from(rx_chart),
+            GridItem::from(tx_chart),
+        ])
+        .with_grid(2, 1)
+        .with_theme(ChartTheme::light());
+
         Self {
+            active_tab: ActiveTab::CpuMemory,
             sys,
+            networks,
             start_time: Instant::now(),
             timestamps: VecDeque::with_capacity(cap + 1),
             cpu_data,
             mem_data: VecDeque::with_capacity(cap + 1),
+            net_rx_data: VecDeque::with_capacity(cap + 1),
+            net_tx_data: VecDeque::with_capacity(cap + 1),
             show_mean_only: false,
             show_spline: true,
             sample_period_sec,
@@ -215,7 +304,8 @@ impl MonitorState {
             spline_smooth,
             spline_smooth_input: format!("{spline_smooth:.3}"),
             window_width: 1000,
-            multi_chart,
+            cpu_mem_chart,
+            net_chart,
         }
     }
 
@@ -239,31 +329,16 @@ impl MonitorState {
     /// Resize and trim all rolling buffers to match the current period and window span.
     fn apply_new_capacity(&mut self) {
         let cap = capacity_for(self.sample_period_sec, self.window_time_span);
-        while self.timestamps.len() > cap {
-            self.timestamps.pop_front();
-        }
-        if self.timestamps.capacity() < cap + 1 {
-            self.timestamps.reserve(cap + 1 - self.timestamps.capacity());
-        }
-
+        trim_and_reserve(&mut self.timestamps, cap);
         for buf in &mut self.cpu_data {
-            while buf.len() > cap {
-                buf.pop_front();
-            }
-            if buf.capacity() < cap + 1 {
-                buf.reserve(cap + 1 - buf.capacity());
-            }
+            trim_and_reserve(buf, cap);
         }
-
-        while self.mem_data.len() > cap {
-            self.mem_data.pop_front();
-        }
-        if self.mem_data.capacity() < cap + 1 {
-            self.mem_data.reserve(cap + 1 - self.mem_data.capacity());
-        }
+        trim_and_reserve(&mut self.mem_data, cap);
+        trim_and_reserve(&mut self.net_rx_data, cap);
+        trim_and_reserve(&mut self.net_tx_data, cap);
     }
 
-    /// Rebuild both `cartesius` tiles from the current rolling buffers and display settings.
+    /// Rebuild both `cartesius` dashboards from the current rolling buffers and display settings.
     fn rebuild_charts(&mut self) {
         let latest_t = self.timestamps.back().copied().unwrap_or(0.0);
         let x_max = latest_t;
@@ -280,6 +355,8 @@ impl MonitorState {
                     buf,
                     self.show_spline,
                     self.spline_smooth,
+                    Y_MIN,
+                    Y_MAX,
                 );
                 // Empty label omits individual cores from the legend to keep it uncluttered.
                 let series = Series::new(
@@ -300,6 +377,8 @@ impl MonitorState {
                 &mean_vals,
                 self.show_spline,
                 self.spline_smooth,
+                Y_MIN,
+                Y_MAX,
             );
             let mean_series = Series::new(
                 "Mean CPU",
@@ -312,8 +391,17 @@ impl MonitorState {
             cpu_series.push(mean_series);
         }
 
-        let _ = self.multi_chart.update_chart(CPU_TILE_IDX, |chart| {
-            *chart = build_single_chart("CPU Usage (%)", x_min, x_max, cpu_series);
+        let _ = self.cpu_mem_chart.update_chart(CPU_TILE_IDX, |chart| {
+            *chart = build_single_chart(
+                "CPU Usage (%)",
+                "Usage (%)",
+                x_min,
+                x_max,
+                Y_MIN,
+                Y_MAX,
+                LINKED_X_GROUP_SYS,
+                cpu_series,
+            );
         });
 
         // --- Memory chart series ---
@@ -322,6 +410,8 @@ impl MonitorState {
             &self.mem_data,
             self.show_spline,
             self.spline_smooth,
+            Y_MIN,
+            Y_MAX,
         );
         let mem_series = vec![
             Series::new(
@@ -334,8 +424,83 @@ impl MonitorState {
             .with_points(mem_pts),
         ];
 
-        let _ = self.multi_chart.update_chart(MEM_TILE_IDX, |chart| {
-            *chart = build_single_chart("Memory Usage (%)", x_min, x_max, mem_series);
+        let _ = self.cpu_mem_chart.update_chart(MEM_TILE_IDX, |chart| {
+            *chart = build_single_chart(
+                "Memory Usage (%)",
+                "Usage (%)",
+                x_min,
+                x_max,
+                Y_MIN,
+                Y_MAX,
+                LINKED_X_GROUP_SYS,
+                mem_series,
+            );
+        });
+
+        // --- Network Download (RX) chart series ---
+        let rx_pts = build_curve_points(
+            &self.timestamps,
+            &self.net_rx_data,
+            self.show_spline,
+            self.spline_smooth,
+            0.0,
+            f32::INFINITY,
+        );
+        let rx_y_max = nice_upper_bound(&self.net_rx_data, NET_MIN_Y_MAX_KBPS);
+        let rx_series = vec![
+            Series::new(
+                "Download (RX)",
+                SeriesStyle::Line {
+                    width: NET_LINE_WIDTH,
+                    color: Some(NET_RX_COLOR),
+                },
+            )
+            .with_points(rx_pts),
+        ];
+        let _ = self.net_chart.update_chart(NET_RX_TILE_IDX, |chart| {
+            *chart = build_single_chart(
+                "Network Download (RX)",
+                "KB/s",
+                x_min,
+                x_max,
+                0.0,
+                rx_y_max,
+                LINKED_X_GROUP_NET,
+                rx_series,
+            );
+        });
+
+        // --- Network Upload (TX) chart series ---
+        let tx_pts = build_curve_points(
+            &self.timestamps,
+            &self.net_tx_data,
+            self.show_spline,
+            self.spline_smooth,
+            0.0,
+            f32::INFINITY,
+        );
+        let tx_y_max = nice_upper_bound(&self.net_tx_data, NET_MIN_Y_MAX_KBPS);
+        let tx_series = vec![
+            Series::new(
+                "Upload (TX)",
+                SeriesStyle::Line {
+                    width: NET_LINE_WIDTH,
+                    color: Some(NET_TX_COLOR),
+                },
+            )
+            .with_points(tx_pts),
+        ];
+        let _ = self.net_chart.update_chart(NET_TX_TILE_IDX, |chart| {
+            *chart = build_single_chart(
+                "Network Upload (TX)",
+                "KB/s",
+                x_min,
+                x_max,
+                0.0,
+                tx_y_max,
+                LINKED_X_GROUP_NET,
+                tx_series,
+            );
         });
     }
 }
@@ -348,19 +513,22 @@ fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMess
         MonitorMessage::Tick => {
             state.sys.refresh_cpu_usage();
             state.sys.refresh_memory();
+            state.networks.refresh(true);
 
             let cap = capacity_for(state.sample_period_sec, state.window_time_span);
 
             // Guarantee strictly increasing timestamps for spline fitting.
+            let prev_t = state.timestamps.back().copied();
             let raw_t = state.start_time.elapsed().as_secs_f32();
-            let t = match state.timestamps.back().copied() {
+            let t = match prev_t {
                 Some(prev) if raw_t <= prev => prev + 1e-4,
                 _ => raw_t,
             };
-            if state.timestamps.len() >= cap {
-                state.timestamps.pop_front();
-            }
-            state.timestamps.push_back(t);
+            let dt = prev_t
+                .map(|prev| (t - prev).max(0.001))
+                .unwrap_or_else(|| state.sample_period_sec.max(0.001));
+
+            push_capped(&mut state.timestamps, t, cap);
 
             let total = state.sys.total_memory() as f32;
             let used = state.sys.used_memory() as f32;
@@ -369,21 +537,34 @@ fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMess
             } else {
                 0.0
             };
-            if state.mem_data.len() >= cap {
-                state.mem_data.pop_front();
-            }
-            state.mem_data.push_back(mem_pct);
+            push_capped(&mut state.mem_data, mem_pct, cap);
 
             let cpus = state.sys.cpus();
             for (buf, cpu) in state.cpu_data.iter_mut().zip(cpus.iter()) {
                 let y = cpu.cpu_usage().clamp(Y_MIN, Y_MAX);
-                if buf.len() >= cap {
-                    buf.pop_front();
-                }
-                buf.push_back(y);
+                push_capped(buf, y, cap);
             }
 
+            // Sum non-loopback network traffic since last refresh and convert to KB/s.
+            let mut rx_bytes: u64 = 0;
+            let mut tx_bytes: u64 = 0;
+            for (iface, data) in &state.networks {
+                if is_loopback_interface(iface) {
+                    continue;
+                }
+                rx_bytes = rx_bytes.saturating_add(data.received());
+                tx_bytes = tx_bytes.saturating_add(data.transmitted());
+            }
+            let rx_kbps = (rx_bytes as f32 / 1024.0) / dt;
+            let tx_kbps = (tx_bytes as f32 / 1024.0) / dt;
+            push_capped(&mut state.net_rx_data, rx_kbps, cap);
+            push_capped(&mut state.net_tx_data, tx_kbps, cap);
+
             state.rebuild_charts();
+        }
+
+        MonitorMessage::SelectTab(tab) => {
+            state.active_tab = tab;
         }
 
         MonitorMessage::IcedEvent(Event::Window(window::Event::Resized(size))) => {
@@ -471,16 +652,71 @@ fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMess
 
 /* ---------------------- view ---------------------- */
 
-/// Declarative UI composition: adaptive toolbar above the `cartesius` [`MultiChart`].
+/// Active tab accent color (IDE-style underline).
+const TAB_ACCENT_COLOR: Color = Color::from_rgb(0.12, 0.48, 0.92);
+/// Active tab label color.
+const TAB_ACTIVE_TEXT: Color = Color::from_rgb(0.10, 0.10, 0.12);
+/// Inactive tab label color.
+const TAB_INACTIVE_TEXT: Color = Color::from_rgb(0.45, 0.45, 0.48);
+/// Inactive tab label color on mouse hover.
+const TAB_HOVER_TEXT: Color = Color::from_rgb(0.20, 0.20, 0.24);
+
+/// Build an IDE-style text-only tab (transparent background, 2px accent underline when active).
+fn tab_button(
+    label: &str,
+    tab: ActiveTab,
+    active: ActiveTab,
+    width: f32,
+) -> Element<'_, MonitorMessage> {
+    let is_active = tab == active;
+
+    let label_widget = text(label)
+        .size(14)
+        .width(Length::Fixed(width))
+        .align_x(Horizontal::Center);
+
+    let btn = button(label_widget)
+        .on_press(MonitorMessage::SelectTab(tab))
+        .padding([6, 4])
+        .style(move |_theme: &Theme, status: button::Status| {
+            let text_color = if is_active {
+                TAB_ACTIVE_TEXT
+            } else {
+                match status {
+                    button::Status::Hovered | button::Status::Pressed => TAB_HOVER_TEXT,
+                    _ => TAB_INACTIVE_TEXT,
+                }
+            };
+            button::Style {
+                background: None,
+                text_color,
+                ..button::Style::default()
+            }
+        });
+
+    let underline = container(Space::new().width(Length::Fixed(width + 8.0)).height(2)).style(
+        move |_theme: &Theme| container::Style {
+            background: is_active.then_some(TAB_ACCENT_COLOR.into()),
+            ..container::Style::default()
+        },
+    );
+
+    column![btn, underline].spacing(0).into()
+}
+
+/// Declarative UI composition: adaptive toolbar, IDE-style tab strip directly above the active
+/// `cartesius` [`MultiChart`].
 fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
-    let btn_mean = button(text(if state.show_mean_only {
-        "All cpu"
-    } else {
-        "Mean only"
-    }))
-    .on_press(MonitorMessage::ToggleMeanOnly)
-    .width(Length::Fixed(BUTTON_W))
-    .height(Length::Fixed(BUTTON_H));
+    let tab_bar = column![
+        row![
+            tab_button("CPU / Memory", ActiveTab::CpuMemory, state.active_tab, 116.0),
+            tab_button("Network", ActiveTab::Network, state.active_tab, 84.0),
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center),
+        rule::horizontal(1),
+    ]
+    .spacing(0);
 
     let btn_spline = button(text(if state.show_spline {
         "Spline off"
@@ -530,10 +766,33 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         text(s.to_owned()).width(Length::Fixed(LABEL_W)).into()
     };
 
+    // Tab-specific leading control: CPU mean toggle on CPU tab, live RX/TX summary on Network tab.
+    let tab_leading: Element<'_, MonitorMessage> = match state.active_tab {
+        ActiveTab::CpuMemory => button(text(if state.show_mean_only {
+            "All cpu"
+        } else {
+            "Mean only"
+        }))
+        .on_press(MonitorMessage::ToggleMeanOnly)
+        .width(Length::Fixed(BUTTON_W))
+        .height(Length::Fixed(BUTTON_H))
+        .into(),
+        ActiveTab::Network => {
+            let rx = state.net_rx_data.back().copied().unwrap_or(0.0);
+            let tx = state.net_tx_data.back().copied().unwrap_or(0.0);
+            text(format!(
+                "RX: {}   TX: {}",
+                format_rate_kbps(rx),
+                format_rate_kbps(tx)
+            ))
+            .into()
+        }
+    };
+
     let compact = state.window_width < 980;
     let controls: Element<'_, MonitorMessage> = if compact {
         column![
-            row![btn_mean, btn_spline]
+            row![tab_leading, btn_spline]
                 .spacing(8)
                 .align_y(Vertical::Center),
             row![lbl("refresh rate (s):"), refresh_control]
@@ -550,7 +809,7 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         .into()
     } else {
         row![
-            btn_mean,
+            tab_leading,
             btn_spline,
             text("refresh (s):"),
             refresh_control,
@@ -564,39 +823,98 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         .into()
     };
 
-    let charts = container(state.multi_chart.to_element())
+    let active_chart = match state.active_tab {
+        ActiveTab::CpuMemory => state.cpu_mem_chart.to_element(),
+        ActiveTab::Network => state.net_chart.to_element(),
+    };
+
+    let charts = container(active_chart)
         .width(Length::Fill)
         .height(Length::Fill);
 
-    column![controls, charts]
-        .spacing(12)
+    let chart_panel = column![tab_bar, charts]
+        .spacing(4)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    column![controls, chart_panel]
+        .spacing(10)
         .padding(12)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
 }
 
-/* -------------------- chart helpers ---------------------- */
+/* -------------------- chart & buffer helpers ---------------------- */
 
-/// Construct a styled [`SingleChart`] with fixed 0–100% Y bounds, sliding X bounds,
-/// and synchronized X-axis interaction.
+/// Trim a [`VecDeque`] to at most `cap` elements and ensure capacity for one more push.
+#[inline]
+fn trim_and_reserve(buf: &mut VecDeque<f32>, cap: usize) {
+    while buf.len() > cap {
+        buf.pop_front();
+    }
+    if buf.capacity() < cap + 1 {
+        buf.reserve(cap + 1 - buf.capacity());
+    }
+}
+
+/// Push a sample onto a bounded [`VecDeque`], evicting the oldest element when full.
+#[inline]
+fn push_capped(buf: &mut VecDeque<f32>, val: f32, cap: usize) {
+    while buf.len() >= cap {
+        buf.pop_front();
+    }
+    buf.push_back(val);
+}
+
+/// Return `true` for loopback network interfaces (`lo`, `lo0`, etc.).
+#[inline]
+fn is_loopback_interface(name: &str) -> bool {
+    name == "lo" || name.starts_with("lo0")
+}
+
+/// Format a throughput value in KB/s as a compact human-readable rate (`KB/s` or `MB/s`).
+fn format_rate_kbps(kbps: f32) -> String {
+    if kbps >= 1024.0 {
+        format!("{:.2} MB/s", kbps / 1024.0)
+    } else {
+        format!("{kbps:.1} KB/s")
+    }
+}
+
+/// Compute a padded upper Y-axis bound from the current window, floored at `min_upper`.
+fn nice_upper_bound(values: &VecDeque<f32>, min_upper: f32) -> f32 {
+    let peak = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f32, f32::max);
+    (peak * 1.15).max(min_upper)
+}
+
+/// Construct a styled [`SingleChart`] with explicit X/Y bounds and linked X-axis interaction.
+#[allow(clippy::too_many_arguments)]
 fn build_single_chart(
     title: &str,
+    y_label: &str,
     x_min: f32,
     x_max: f32,
+    y_min: f32,
+    y_max: f32,
+    linked_group: &str,
     series: Vec<Series>,
 ) -> SingleChart {
     SingleChart::new(title)
         .series(series)
         .x_label("Time (s)")
-        .y_label("Usage (%)")
+        .y_label(y_label)
         .with_x_min(x_min)
         .with_x_max(x_max)
-        .with_y_min(Y_MIN)
-        .with_y_max(Y_MAX)
-        .with_linked_x_group(LINKED_X_GROUP)
+        .with_y_min(y_min)
+        .with_y_max(y_max)
+        .with_linked_x_group(linked_group)
         .with_legend_position(LegendPosition::UpperLeft)
-        .with_y_label_area_size(58)
+        .with_y_label_area_size(64)
         .with_minor_grid(false)
         .with_y_labels(10)
 }
@@ -624,12 +942,14 @@ fn compute_mean_series(series_list: &[VecDeque<f32>]) -> Option<VecDeque<f32>> {
 }
 
 /// Convert a `(timestamps, values)` pair into [`PointData`] points, optionally applying
-/// a cubic smoothing spline via `spline-approx`.
+/// a cubic smoothing spline via `spline-approx` and clamping `y` to `[y_min, y_max]`.
 fn build_curve_points(
     timestamps: &VecDeque<f32>,
     values: &VecDeque<f32>,
     show_spline: bool,
     spline_smooth: f32,
+    y_min: f32,
+    y_max: f32,
 ) -> Vec<PointData> {
     let n = timestamps.len().min(values.len());
     if n == 0 {
@@ -654,14 +974,14 @@ fn build_curve_points(
             return xi
                 .iter()
                 .zip(yi.iter())
-                .map(|(&tx, &ty)| PointData::new(tx, ty.clamp(Y_MIN, Y_MAX)))
+                .map(|(&tx, &ty)| PointData::new(tx, ty.clamp(y_min, y_max)))
                 .collect();
         }
     }
 
     x.into_iter()
         .zip(y)
-        .map(|(tx, ty)| PointData::new(tx, ty.clamp(Y_MIN, Y_MAX)))
+        .map(|(tx, ty)| PointData::new(tx, ty.clamp(y_min, y_max)))
         .collect()
 }
 
@@ -725,10 +1045,10 @@ mod tests {
         let ts: VecDeque<f32> = [0.0, 1.0, 2.0, 3.0, 4.0].into_iter().collect();
         let ys: VecDeque<f32> = [10.0, 25.0, 40.0, 30.0, 50.0].into_iter().collect();
 
-        let raw = build_curve_points(&ts, &ys, false, 1.0);
+        let raw = build_curve_points(&ts, &ys, false, 1.0, Y_MIN, Y_MAX);
         assert_eq!(raw.len(), 5);
 
-        let smooth = build_curve_points(&ts, &ys, true, 0.9);
+        let smooth = build_curve_points(&ts, &ys, true, 0.9, Y_MIN, Y_MAX);
         assert_eq!(smooth.len(), 4 * SPLINE_UPSAMPLE);
         assert!(smooth.iter().all(|p| (Y_MIN..=Y_MAX).contains(&p.y)));
     }
@@ -739,5 +1059,19 @@ mod tests {
         let c1: VecDeque<f32> = [30.0, 40.0, 50.0].into_iter().collect();
         let mean = compute_mean_series(&[c0, c1]).expect("non-empty mean");
         assert_eq!(mean, VecDeque::from([20.0, 30.0, 40.0]));
+    }
+
+    #[test]
+    fn rate_formatting_switches_units() {
+        assert_eq!(format_rate_kbps(512.34), "512.3 KB/s");
+        assert_eq!(format_rate_kbps(2048.0), "2.00 MB/s");
+    }
+
+    #[test]
+    fn upper_bound_respects_floor_and_headroom() {
+        let empty = VecDeque::new();
+        assert_eq!(nice_upper_bound(&empty, 10.0), 10.0);
+        let peak = VecDeque::from([5.0, 100.0, 20.0]);
+        assert!((nice_upper_bound(&peak, 10.0) - 115.0).abs() < 1e-4);
     }
 }
