@@ -598,6 +598,7 @@ fn build_single_chart(
         .with_legend_position(LegendPosition::UpperLeft)
         .with_y_label_area_size(58)
         .with_minor_grid(false)
+        .with_y_labels(10)
 }
 
 /// Compute the pointwise mean across all non-empty CPU series, right-aligned to the
