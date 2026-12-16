@@ -25,11 +25,13 @@ use iced::keyboard;
 use iced::keyboard::key::Named;
 use iced::time::{self, Duration};
 use iced::widget::operation::{focus_next, focus_previous};
-use iced::widget::{Space, button, column, container, row, rule, text, text_input};
+use iced::widget::{Space, button, column, container, row, rule, scrollable, text, text_input};
 use iced::{Color, Element, Event, Length, Subscription, Task, Theme, window};
 use ndarray::Array1;
 use spline_approx::CubicSmoothingSpline;
-use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, Networks, System};
+use sysinfo::{
+    MINIMUM_CPU_UPDATE_INTERVAL, Networks, ProcessRefreshKind, ProcessesToUpdate, System,
+};
 
 /* ---------------- configuration ---------------- */
 
@@ -94,6 +96,9 @@ const INPUT_W: f32 = 84.0;
 const INPUT_PAD: u16 = 6;
 /// Text input font size in device-independent pixels.
 const INPUT_FONT_PX: f32 = 15.0;
+/// Maximum number of top processes displayed in the Processes tab.
+const TOP_PROCESS_LIMIT: usize = 25;
+
 /// Fixed label width for compact alignment.
 const LABEL_W: f32 = 115.0;
 
@@ -132,6 +137,30 @@ enum ActiveTab {
     CpuMemory,
     /// Stacked Network Download (RX) and Upload (TX) throughput charts.
     Network,
+    /// Live Top-Processes table sorted by CPU or Memory.
+    Processes,
+}
+
+/// Sort criterion for the Top-Processes table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessSort {
+    /// Sort descending by CPU utilization (%).
+    Cpu,
+    /// Sort descending by resident memory usage (bytes).
+    Memory,
+}
+
+/// Snapshot of a single running process for rendering in the Processes tab.
+#[derive(Debug, Clone)]
+struct ProcessRow {
+    /// Operating system process ID.
+    pid: u32,
+    /// Display name of the process.
+    name: String,
+    /// CPU utilization percentage (may exceed 100% on multi-core systems).
+    cpu_usage: f32,
+    /// Resident memory usage in bytes.
+    memory_bytes: u64,
 }
 
 /// Messages representing all user and system events that mutate [`MonitorState`].
@@ -143,6 +172,10 @@ enum MonitorMessage {
     IcedEvent(Event),
     /// Switch the active view tab.
     SelectTab(ActiveTab),
+    /// Change the sort column in the Processes tab.
+    SetProcessSort(ProcessSort),
+    /// Update the substring filter in the Processes tab.
+    ProcessFilterChanged(String),
     /// Toggle between all CPU cores and mean-only display.
     ToggleMeanOnly,
     /// Toggle cubic smoothing spline rendering on/off.
@@ -208,6 +241,14 @@ struct MonitorState {
     cpu_mem_chart: MultiChart,
     /// Two-tile vertical `cartesius` dashboard for the Network tab.
     net_chart: MultiChart,
+    /// Active sort order in the Processes tab.
+    process_sort: ProcessSort,
+    /// Case-insensitive substring filter for process names.
+    process_filter: String,
+    /// Total number of running processes observed in the last refresh.
+    total_processes: usize,
+    /// Sorted top processes snapshot displayed in the Processes tab.
+    top_processes: Vec<ProcessRow>,
 }
 
 impl MonitorState {
@@ -306,7 +347,48 @@ impl MonitorState {
             window_width: 1000,
             cpu_mem_chart,
             net_chart,
+            process_sort: ProcessSort::Cpu,
+            process_filter: String::new(),
+            total_processes: 0,
+            top_processes: Vec::new(),
         }
+    }
+
+    /// Refresh process metrics via `sysinfo` and rebuild the sorted/filtered [`Self::top_processes`] list.
+    fn refresh_top_processes(&mut self) {
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
+        self.rebuild_process_rows();
+    }
+
+    /// Re-filter and re-sort [`Self::top_processes`] from the currently cached `sysinfo` process table.
+    fn rebuild_process_rows(&mut self) {
+        let filter_lower = self.process_filter.trim().to_lowercase();
+        let all_procs = self.sys.processes();
+        self.total_processes = all_procs.len();
+
+        let mut rows: Vec<ProcessRow> = all_procs
+            .iter()
+            .filter_map(|(pid, proc_info)| {
+                let name = proc_info.name().to_string_lossy().into_owned();
+                if !filter_lower.is_empty() && !name.to_lowercase().contains(&filter_lower) {
+                    return None;
+                }
+                Some(ProcessRow {
+                    pid: pid.as_u32(),
+                    name,
+                    cpu_usage: proc_info.cpu_usage(),
+                    memory_bytes: proc_info.memory(),
+                })
+            })
+            .collect();
+
+        sort_process_rows(&mut rows, self.process_sort);
+        rows.truncate(TOP_PROCESS_LIMIT);
+        self.top_processes = rows;
     }
 
     /// Convert the floating-point sampling period into an `iced::time::Duration`.
@@ -561,10 +643,27 @@ fn update(state: &mut MonitorState, message: MonitorMessage) -> Task<MonitorMess
             push_capped(&mut state.net_tx_data, tx_kbps, cap);
 
             state.rebuild_charts();
+
+            if state.active_tab == ActiveTab::Processes {
+                state.refresh_top_processes();
+            }
         }
 
         MonitorMessage::SelectTab(tab) => {
             state.active_tab = tab;
+            if tab == ActiveTab::Processes {
+                state.refresh_top_processes();
+            }
+        }
+
+        MonitorMessage::SetProcessSort(sort) => {
+            state.process_sort = sort;
+            state.rebuild_process_rows();
+        }
+
+        MonitorMessage::ProcessFilterChanged(filter) => {
+            state.process_filter = filter;
+            state.rebuild_process_rows();
         }
 
         MonitorMessage::IcedEvent(Event::Window(window::Event::Resized(size))) => {
@@ -711,6 +810,7 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         row![
             tab_button("CPU / Memory", ActiveTab::CpuMemory, state.active_tab, 116.0),
             tab_button("Network", ActiveTab::Network, state.active_tab, 84.0),
+            tab_button("Processes", ActiveTab::Processes, state.active_tab, 96.0),
         ]
         .spacing(4)
         .align_y(Vertical::Center),
@@ -766,7 +866,7 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         text(s.to_owned()).width(Length::Fixed(LABEL_W)).into()
     };
 
-    // Tab-specific leading control: CPU mean toggle on CPU tab, live RX/TX summary on Network tab.
+    // Tab-specific leading control: CPU mean toggle, live RX/TX summary, or process sort/filter.
     let tab_leading: Element<'_, MonitorMessage> = match state.active_tab {
         ActiveTab::CpuMemory => button(text(if state.show_mean_only {
             "All cpu"
@@ -787,10 +887,47 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
             ))
             .into()
         }
+        ActiveTab::Processes => {
+            let btn_sort_cpu = button(text("Sort: CPU"))
+                .on_press(MonitorMessage::SetProcessSort(ProcessSort::Cpu))
+                .style(if state.process_sort == ProcessSort::Cpu {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .height(Length::Fixed(BUTTON_H));
+            let btn_sort_mem = button(text("Sort: Mem"))
+                .on_press(MonitorMessage::SetProcessSort(ProcessSort::Memory))
+                .style(if state.process_sort == ProcessSort::Memory {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .height(Length::Fixed(BUTTON_H));
+            let inp_filter = text_input("Filter process...", &state.process_filter)
+                .on_input(MonitorMessage::ProcessFilterChanged)
+                .padding(INPUT_PAD)
+                .size(INPUT_FONT_PX)
+                .width(Length::Fixed(160.0));
+            row![
+                btn_sort_cpu,
+                btn_sort_mem,
+                inp_filter,
+                text(format!("Total: {}", state.total_processes)),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center)
+            .into()
+        }
     };
 
     let compact = state.window_width < 980;
-    let controls: Element<'_, MonitorMessage> = if compact {
+    let controls: Element<'_, MonitorMessage> = if state.active_tab == ActiveTab::Processes {
+        row![tab_leading, text("refresh (s):"), refresh_control]
+            .spacing(12)
+            .align_y(Vertical::Center)
+            .into()
+    } else if compact {
         column![
             row![tab_leading, btn_spline]
                 .spacing(8)
@@ -823,26 +960,112 @@ fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
         .into()
     };
 
-    let active_chart = match state.active_tab {
-        ActiveTab::CpuMemory => state.cpu_mem_chart.to_element(),
-        ActiveTab::Network => state.net_chart.to_element(),
+    let active_content: Element<'_, MonitorMessage> = match state.active_tab {
+        ActiveTab::CpuMemory => container(state.cpu_mem_chart.to_element())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        ActiveTab::Network => container(state.net_chart.to_element())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        ActiveTab::Processes => view_processes_table(state),
     };
 
-    let charts = container(active_chart)
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-    let chart_panel = column![tab_bar, charts]
+    let main_panel = column![tab_bar, active_content]
         .spacing(4)
         .width(Length::Fill)
         .height(Length::Fill);
 
-    column![controls, chart_panel]
+    column![controls, main_panel]
         .spacing(10)
         .padding(12)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+/// Render the scrollable Top-Processes table for the Processes tab.
+fn view_processes_table(state: &MonitorState) -> Element<'_, MonitorMessage> {
+    let header_color = Color::from_rgb(0.35, 0.35, 0.40);
+    let header = container(
+        row![
+            text("PID")
+                .size(13)
+                .color(header_color)
+                .width(Length::Fixed(80.0))
+                .align_x(Horizontal::Right),
+            text("Process")
+                .size(13)
+                .color(header_color)
+                .width(Length::Fill),
+            text(if state.process_sort == ProcessSort::Cpu {
+                "CPU % ▼"
+            } else {
+                "CPU %"
+            })
+            .size(13)
+            .color(header_color)
+            .width(Length::Fixed(100.0))
+            .align_x(Horizontal::Right),
+            text(if state.process_sort == ProcessSort::Memory {
+                "Memory ▼"
+            } else {
+                "Memory"
+            })
+            .size(13)
+            .color(header_color)
+            .width(Length::Fixed(110.0))
+            .align_x(Horizontal::Right),
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+    )
+    .padding([8, 12]);
+
+    let mut rows_col = column![].spacing(0);
+    for (idx, proc_row) in state.top_processes.iter().enumerate() {
+        let zebra = idx % 2 == 1;
+        let row_bg = zebra.then_some(Color::from_rgb(0.96, 0.96, 0.97).into());
+        let item = container(
+            row![
+                text(proc_row.pid.to_string())
+                    .size(14)
+                    .width(Length::Fixed(80.0))
+                    .align_x(Horizontal::Right),
+                text(proc_row.name.as_str()).size(14).width(Length::Fill),
+                text(format!("{:.1} %", proc_row.cpu_usage))
+                    .size(14)
+                    .width(Length::Fixed(100.0))
+                    .align_x(Horizontal::Right),
+                text(format_memory_bytes(proc_row.memory_bytes))
+                    .size(14)
+                    .width(Length::Fixed(110.0))
+                    .align_x(Horizontal::Right),
+            ]
+            .spacing(12)
+            .align_y(Vertical::Center),
+        )
+        .padding([6, 12])
+        .width(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: row_bg,
+            ..container::Style::default()
+        });
+        rows_col = rows_col.push(item);
+    }
+
+    column![
+        header,
+        rule::horizontal(1),
+        scrollable(rows_col)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    ]
+    .spacing(0)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 
 /* -------------------- chart & buffer helpers ---------------------- */
@@ -880,6 +1103,39 @@ fn format_rate_kbps(kbps: f32) -> String {
     } else {
         format!("{kbps:.1} KB/s")
     }
+}
+
+/// Format a resident memory size in bytes as a compact human-readable string (`KB`, `MB`, or `GB`).
+fn format_memory_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.0} KB", b / KB)
+    }
+}
+
+/// Sort [`ProcessRow`] entries descending by the active [`ProcessSort`] criterion, with
+/// deterministic tie-breaking by secondary metric and PID.
+fn sort_process_rows(rows: &mut [ProcessRow], sort: ProcessSort) {
+    rows.sort_by(|a, b| match sort {
+        ProcessSort::Cpu => b
+            .cpu_usage
+            .total_cmp(&a.cpu_usage)
+            .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+            .then_with(|| a.pid.cmp(&b.pid)),
+        ProcessSort::Memory => b
+            .memory_bytes
+            .cmp(&a.memory_bytes)
+            .then_with(|| b.cpu_usage.total_cmp(&a.cpu_usage))
+            .then_with(|| a.pid.cmp(&b.pid)),
+    });
 }
 
 /// Compute a padded upper Y-axis bound from the current window, floored at `min_upper`.
@@ -1073,5 +1329,36 @@ mod tests {
         assert_eq!(nice_upper_bound(&empty, 10.0), 10.0);
         let peak = VecDeque::from([5.0, 100.0, 20.0]);
         assert!((nice_upper_bound(&peak, 10.0) - 115.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn memory_formatting_scales_units() {
+        assert_eq!(format_memory_bytes(512 * 1024), "512 KB");
+        assert_eq!(format_memory_bytes(256 * 1024 * 1024), "256.0 MB");
+        assert_eq!(format_memory_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn process_rows_sort_by_cpu_and_memory() {
+        let mut rows = vec![
+            ProcessRow {
+                pid: 1,
+                name: "a".into(),
+                cpu_usage: 12.0,
+                memory_bytes: 500,
+            },
+            ProcessRow {
+                pid: 2,
+                name: "b".into(),
+                cpu_usage: 45.0,
+                memory_bytes: 100,
+            },
+        ];
+
+        sort_process_rows(&mut rows, ProcessSort::Cpu);
+        assert_eq!(rows[0].pid, 2);
+
+        sort_process_rows(&mut rows, ProcessSort::Memory);
+        assert_eq!(rows[0].pid, 1);
     }
 }
