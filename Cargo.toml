@@ -1,6 +1,6 @@
 [package]
 name = "sys_monitor"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version = "1.89"
 description = "Real-time CPU, Memory, Network & Top-Processes system monitor built with iced and cartesius"
