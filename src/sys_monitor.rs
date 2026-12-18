@@ -111,7 +111,8 @@ fn capacity_for(sample_period_sec: f32, window_sec: f32) -> usize {
 
 /// Entry point: initializes macOS unified logging and runs the `iced` 0.14 application.
 pub fn main() -> iced::Result {
-    // Initialize Apple's Unified Logging System
+    // Initialize Apple's Unified Logging System on macOS
+    #[cfg(target_os = "macos")]
     let _ = oslog::OsLogger::new("eu.aweirich.sysmonitor")
         .level_filter(log::LevelFilter::Debug)
         .init();
@@ -292,12 +293,10 @@ impl MonitorState {
             LINKED_X_GROUP_SYS,
             Vec::new(),
         );
-        let cpu_mem_chart = MultiChart::new(vec![
-            GridItem::from(cpu_chart),
-            GridItem::from(mem_chart),
-        ])
-        .with_grid(2, 1)
-        .with_theme(ChartTheme::light());
+        let cpu_mem_chart =
+            MultiChart::new(vec![GridItem::from(cpu_chart), GridItem::from(mem_chart)])
+                .with_grid(2, 1)
+                .with_theme(ChartTheme::light());
 
         let rx_chart = build_single_chart(
             "Network Download (RX)",
@@ -319,12 +318,9 @@ impl MonitorState {
             LINKED_X_GROUP_NET,
             Vec::new(),
         );
-        let net_chart = MultiChart::new(vec![
-            GridItem::from(rx_chart),
-            GridItem::from(tx_chart),
-        ])
-        .with_grid(2, 1)
-        .with_theme(ChartTheme::light());
+        let net_chart = MultiChart::new(vec![GridItem::from(rx_chart), GridItem::from(tx_chart)])
+            .with_grid(2, 1)
+            .with_theme(ChartTheme::light());
 
         Self {
             active_tab: ActiveTab::CpuMemory,
@@ -808,7 +804,12 @@ fn tab_button(
 fn view(state: &MonitorState) -> Element<'_, MonitorMessage> {
     let tab_bar = column![
         row![
-            tab_button("CPU / Memory", ActiveTab::CpuMemory, state.active_tab, 116.0),
+            tab_button(
+                "CPU / Memory",
+                ActiveTab::CpuMemory,
+                state.active_tab,
+                116.0
+            ),
             tab_button("Network", ActiveTab::Network, state.active_tab, 84.0),
             tab_button("Processes", ActiveTab::Processes, state.active_tab, 96.0),
         ]
